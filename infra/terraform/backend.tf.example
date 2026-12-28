@@ -1,0 +1,16 @@
+# Remote state for team / CI use. Copy this file to backend.tf AFTER creating:
+#   - an S3 bucket for state (versioned, encrypted, public access blocked)
+#   - a DynamoDB table with partition key "LockID" (String) for state locking
+#     (Terraform >= 1.10 can use S3 native locking with use_lockfile = true
+#     instead of DynamoDB; the required_version here is >= 1.9 so DynamoDB is
+#     the portable choice).
+#
+# Then run: terraform init -migrate-state
+#
+# backend "s3" {
+#   bucket         = "my-terraform-state-bucket"
+#   key            = "ai-chatbot/dev/terraform.tfstate"
+#   region         = "us-east-1"
+#   encrypt        = true
+#   dynamodb_table = "terraform-locks"
+# }

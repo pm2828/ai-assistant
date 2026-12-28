@@ -19,6 +19,15 @@ npm-debug.log*
 yarn-error.log*
 pnpm-debug.log*
 
+# ---- Terraform (Phase 10) ----
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.*.log
+*.tfvars
+*.tfvars.json
+
 # ---- IDE / OS ----
 .idea/
 *.iml

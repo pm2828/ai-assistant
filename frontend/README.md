@@ -53,6 +53,17 @@ docker build -t ai-chatbot-frontend:local .
 - `.dockerignore` keeps `node_modules/`, `dist/` and `.env*` out of the image (the env
   file is never copied; the API base URL is the build arg).
 
+## AWS (S3 + CloudFront)
+
+In production the same `npm run build` output is uploaded to a **private S3 bucket** and
+served by **CloudFront** instead of the nginx container. Build with
+`VITE_API_BASE_URL=/` (the default in the AWS runbook): CloudFront routes `/api/*` to the
+ALB and rewrites extensionless SPA routes to `/index.html` with a CloudFront Function.
+Build it on the same platform-independent steps as Docker (`npm ci`, `npm run build`).
+See main README Section 14 and [`docs/aws/README.md`](../docs/aws/README.md) (runbook
+step 10.5) - the `Host` header is rewritten at CloudFront, so the CloudFront domain is
+whitelisted in the backend's `CORS_ALLOWED_ORIGINS`.
+
 ## Environment
 
 | Variable | Default | Notes |

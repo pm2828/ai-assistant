@@ -10,19 +10,24 @@ A production-style AI Chatbot built phase by phase to demonstrate Java backend d
 
 ```mermaid
 flowchart LR
-    U[Browser<br/>React + Vite] --> CF[CloudFront + S3<br/>static frontend]
-    U --> ALB[Application Load Balancer]
-    CF --> ALB
-    ALB --> ECS[ECS Fargate<br/>Spring Boot]
-    ECS --> RDS[(RDS MySQL)]
+    U[Browser] -->|HTTPS| CF[CloudFront<br/>default cert or ACM]
+    CF -->|"/* static"| S3[(S3 frontend<br/>private + OAC)]
+    CF -->|"/api/* no cache"| ALB[ALB<br/>CloudFront-only + verify header]
+    ALB --> ECS[ECS Fargate<br/>Spring Boot, 1-4 tasks]
+    ECS --> RDS[(RDS MySQL<br/>private subnets)]
     ECS --> SM[Secrets Manager<br/>OpenAI key, JWT secret]
-    ECS --> OAI[OpenAI Responses API]
-    ECS --> CW[CloudWatch<br/>logs + metrics]
+    ECS -->|via NAT| OAI[OpenAI Responses API]
+    ECS --> CW[CloudWatch<br/>logs + alarms] --> SNS[SNS email]
     ECS -. optional .-> REDIS[(ElastiCache Redis)]
-    ECS -. async usage events .-> SQS[SQS + DLQ]
+    ECS -. task role .-> SQS[SQS + DLQ]
     GH[GitHub Actions] --> ECR[ECR] --> ECS
     GH --> S3
+    BUDGET[AWS Budgets] --> MAIL[alert email]
 ```
+
+All of this is defined as Terraform in [`infra/terraform/`](infra/terraform/README.md) and
+documented with the deploy runbook, cost estimate and cleanup in
+[`docs/aws/README.md`](docs/aws/README.md) (Section 14).
 
 Local development - the Docker Compose stack (from Phase 9; MySQL from Phase 1, Redis from Phase 6) and the hot-reload dev loop:
 
@@ -46,8 +51,8 @@ flowchart LR
 | Frontend | React 19, JavaScript (JSX), Vite 7, React Router 7, Axios |
 | Reliability | Resilience4j (retry with backoff, circuit breaker, rate limiter, bulkhead), timeouts, idempotency keys, async usage analytics (SQS + DLQ) |
 | Testing | JUnit 5, Mockito, MockMvc, AssertJ, Testcontainers (MySQL 8.4 + Redis 7), Postman |
-| DevOps | Git, GitHub Actions, Docker, Docker Compose, nginx, SonarQube |
-| AWS | S3, CloudFront, ACM, Route 53, ECR, ECS Fargate, ALB, Auto Scaling, RDS MySQL, Secrets Manager, CloudWatch, VPC, IAM |
+| DevOps | Git, GitHub Actions, Docker, Docker Compose, nginx, SonarQube, Terraform 1.9+ (AWS provider ~> 6.0) |
+| AWS | VPC (public/private-app/private-db subnets, IGW, NAT), S3 + OAC, CloudFront, ACM, Route 53 (optional), ECR, ECS Fargate, ALB, Application Auto Scaling, RDS MySQL, ElastiCache Redis (optional), Secrets Manager, CloudWatch, SNS, SQS, IAM, AWS Budgets |
 | Optional | Kubernetes / EKS |
 
 ## 3. Repository structure
@@ -60,8 +65,11 @@ ai-assitant/
 ├── README.md
 ├── PROGRESS.md                 # phase-by-phase checklist
 ├── docs/
+│   ├── aws/                    # AWS architecture, deploy runbook, cost & cleanup (Phase 10)
 │   ├── interview-notes/        # per-phase interview study notes
 │   └── postman/                # Postman collection (one request per endpoint)
+├── infra/
+│   └── terraform/              # AWS infrastructure as code (Phase 10): VPC, RDS, ECS, ALB, S3/CloudFront, ...
 ├── backend/                    # Spring Boot application
 │   ├── Dockerfile              # multi-stage Maven -> JRE 17 alpine, non-root (Phase 9)
 │   ├── .dockerignore
@@ -898,7 +906,7 @@ All services use `restart: unless-stopped` and reach each other over the default
 
 ### 13.5 Configuration in Compose
 
-- `docker-compose.yml` passes every backend setting from the root `.env` with a default (`${OPENAI_MODEL:-gpt-4o-mini}`, ...), mirroring Section 14. `DB_URL` and `REDIS_HOST` are **fixed in the compose file** to `mysql` and `redis`: inside a container `localhost` is the container itself, not the host.
+- `docker-compose.yml` passes every backend setting from the root `.env` with a default (`${OPENAI_MODEL:-gpt-4o-mini}`, ...), mirroring Section 15. `DB_URL` and `REDIS_HOST` are **fixed in the compose file** to `mysql` and `redis`: inside a container `localhost` is the container itself, not the host.
 - `.env` is read by Compose for interpolation only; it is never copied into an image.
 - Frontend build arg `FRONTEND_API_BASE_URL` (default `/`) controls the API base URL inlined into the bundle. `/` means same-origin; set it to e.g. `http://localhost:8080` only if the browser should call the backend directly (then add `http://localhost:3000` to `CORS_ALLOWED_ORIGINS`).
 - Extra host ports: `BACKEND_PORT` and `FRONTEND_PORT` in `.env` (defaults `8080` and `3000`).
@@ -916,7 +924,116 @@ All services use `restart: unless-stopped` and reach each other over the default
 
 **Interview notes:** [`docs/interview-notes/phase-9-docker-compose.md`](docs/interview-notes/phase-9-docker-compose.md) (multi-stage builds, layer caching, non-root containers, reverse proxy vs CORS, nginx DNS re-resolution, health checks, Q&A).
 
-## 14. Environment variables reference
+## 14. AWS architecture (Phase 10)
+
+The production target from Section 1 is defined as code in [`infra/terraform/`](infra/terraform/README.md) (Terraform >= 1.9, AWS provider `~> 6.0`, `random ~> 3.6`). The complete architecture, deploy runbook, cost breakdown, budget alerts and cleanup steps are in [`docs/aws/README.md`](docs/aws/README.md); this section summarises the design and the decisions behind it.
+
+> **Status:** statically validated (`terraform fmt -check`, `terraform init -backend=false`, `terraform validate`) and reviewed - **not applied to a live AWS account** in this phase. The runbook in `docs/aws/README.md` section 10 is the intended (unverified) deploy path.
+
+### 14.1 Infrastructure files
+
+| File | Contents |
+|------|----------|
+| `versions.tf`, `providers.tf`, `variables.tf`, `locals.tf` | Provider pins, default tags (`Project`, `Environment`, `ManagedBy`), inputs (only `alert_email` is required), computed wiring (names, CORS origins, backend env, db-init script) |
+| `network.tf`, `security.tf` | VPC `10.20.0.0/16`, 2 AZs, public / private-app / private-db subnets, IGW, 1 or 2 NAT gateways, route tables, 5 security groups with explicit rule resources |
+| `database.tf`, `elasticache.tf`, `db_init.tf` | RDS MySQL 8.4 (private, gp3, encrypted, backups, RDS-managed master password), optional single-node ElastiCache Redis, one-off Fargate `db-init` task |
+| `secrets.tf`, `sqs.tf`, `iam.tf` | OpenAI key + generated JWT secret + ALB origin-verify header secret, usage queue + DLQ, ECS execution role vs task role |
+| `ecr.tf`, `ecs.tf`, `alb.tf` | Backend repository, ECS cluster/task/service + Auto Scaling, ALB + target group + listeners + header rule |
+| `storage.tf`, `cloudfront.tf` | Private frontend bucket + OAC policy, ALB log bucket, CloudFront distribution + SPA rewrite function, optional ACM aliases + Route 53 records |
+| `monitoring.tf`, `budget.tf`, `outputs.tf` | Log groups, SNS + 5 alarms, monthly AWS Budget with email alerts, outputs incl. `db_bootstrap_command` |
+| `validate.sh`, `.terraform.lock.hcl`, `terraform.tfvars.example`, `backend.tf.example` | Static check, provider checksums (aws 6.75.0 / random 3.9.1), sample variables, optional S3 remote state |
+
+### 14.2 Network and security groups
+
+```mermaid
+flowchart TB
+    subgraph VPC["VPC 10.20.0.0/16 (2 AZs)"]
+        subgraph PUB["public 10.20.0-1.0/24 -> IGW"]
+            ALB[ALB]
+            NAT[NAT gateway]
+        end
+        subgraph APP["private-app 10.20.10-11.0/24 -> NAT"]
+            ECS[ECS Fargate tasks]
+            DI[db-init task]
+        end
+        subgraph DB["private-db 10.20.20-21.0/24, no default route"]
+            RDS[(RDS MySQL)]
+            REDIS[(Redis optional)]
+        end
+    end
+    CF[CloudFront] --> ALB --> ECS --> RDS
+    ECS -.-> REDIS
+    DI --> RDS
+    ECS --> NAT
+    DI --> NAT
+```
+
+| SG | Ingress | Egress |
+|----|---------|--------|
+| `alb` | 80/443 only from the CloudFront prefix list `com.amazonaws.global.cloudfront.origin-facing` | 8080 to `backend` SG |
+| `backend` | 8080 from `alb` SG | 3306 to `rds`; 6379 to `redis` (if enabled); 443 to world (NAT); 53 UDP/TCP to VPC |
+| `rds` | 3306 from `backend` and `db_init` SGs | none |
+| `redis` | 6379 from `backend` SG | none |
+| `db_init` | none | 3306 to `rds`; 443 to world (NAT); 53 UDP/TCP to VPC |
+
+- The DB tier has **no route to the internet** (isolated route table) in addition to SG rules.
+- `single_nat_gateway = true` by default (~$33/month instead of ~$66); production uses two.
+- Interface VPC endpoints for ECR/Logs/Secrets/SQS are documented as a cost optimisation, not created.
+
+### 14.3 Request path and design decisions
+
+- **One public origin.** The browser talks only to CloudFront. `/api/*` has behavior `Managed-CachingDisabled` + `Managed-AllViewerExceptHostHeader` -> ALB; the default behavior serves the private S3 bucket through **OAC** (`Managed-CachingOptimized`, SecurityHeadersPolicy). The SPA is built with `VITE_API_BASE_URL=/`.
+- **SPA fallback with a CloudFront Function, not `custom_error_response`.** `custom_error_response` is distribution-wide and would rewrite legitimate API 403/404s; the `cloudfront-js-2.0` viewer-request function rewrites extensionless paths to `/index.html` on the default behavior only.
+- **CORS through CloudFront -> ALB.** CloudFront rewrites `Host` to the origin domain, so Spring sees the public CloudFront origin as cross-origin; `locals.tf` puts `https://<cloudfront-domain>` (and `https://<app_domain>` if set) into `CORS_ALLOWED_ORIGINS` - the cloud repeat of the Phase 9 nginx `$host` lesson.
+- **ALB origin lockdown.** Security group accepts only the CloudFront managed prefix list, and the listener's default action is a fixed `403`; only requests with the random `X-Origin-Verify` header (added by CloudFront's origin custom header) reach the target group.
+- **Health checks.** Container liveness = `/api/health` (`wget`, 30 s, start period 45 s); ALB target group readiness = `/actuator/health` (db + redis indicators, 15 s, 2 healthy / 3 unhealthy). When `enable_elasticache = false` the task sets `MANAGEMENT_HEALTH_REDIS_ENABLED=false` so the optional cache can never pull tasks out of rotation.
+- **Timeout budget.** SPA axios 60 s >= CloudFront `origin_read_timeout` 60 s > ALB `idle_timeout` 65 s > backend OpenAI 5 s connect / 30 s read x2 retries - the layer closest to the user times out first.
+
+### 14.4 Data tier
+
+- **RDS MySQL 8.4** in the isolated subnets, `publicly_accessible = false`, gp3 20 -> 100 GiB autoscaling, encrypted, 7-day automated backups (03:00-04:00 UTC), maintenance window, error + slowquery logs exported. `manage_master_user_password = true` lets RDS create/rotate the password in Secrets Manager - no DB password in code, variables or state. Demo defaults: `db.t4g.micro`, single-AZ, `skip_final_snapshot = true`; production flips `db_multi_az`, `db_deletion_protection`, `db_skip_final_snapshot`.
+- **Schema bootstrap.** RDS has no init-script hook and Hibernate uses `ddl-auto=validate`, so `db_init.tf` defines a one-off Fargate task (`public.ecr.aws/docker/library/mysql:8.4`) that pipes `backend/src/main/resources/db/schema.sql` (read directly by Terraform via `file()`, same source of truth as local) through a quoted heredoc into `mysql`. It is idempotent (`CREATE TABLE IF NOT EXISTS`) and run via `terraform output -raw db_bootstrap_command`.
+- **ElastiCache Redis** is optional (`enable_elasticache=false` saves ~$12/month): the app's cache and rate limiter fail open and the Redis health indicator is disabled.
+- **SQS** usage queue + DLQ (redrive after 5 receives, 4-day retention, SSE-SQS) wired to the existing `SqsUsageEventPublisher`; the task role can only `sqs:SendMessage`.
+
+### 14.5 Compute and delivery
+
+- **ECR** repository (scan on push, keep 10 images, `force_delete` for cleanup).
+- **ECS Fargate** service in private app subnets (`assign_public_ip = false`): 0.5 vCPU / 1 GiB default (the image's `-XX:MaxRAMPercentage=75.0` scales with task size), config as plain environment, `DB_PASSWORD`/`OPENAI_API_KEY`/`JWT_SECRET` injected from Secrets Manager by the execution role, `awslogs` to CloudWatch.
+- **Deployments:** rolling 100-200% with deregistration delay 30 s and `stopTimeout = 30`; deployment circuit breaker with rollback; `wait_for_steady_state = false` so the first apply works before the image/schema exist.
+- **Auto Scaling:** Application Auto Scaling target tracking on service CPU 60% and memory 75%, min 1 / max 4 tasks; `desired_count` is ignored after creation because Auto Scaling owns it.
+- **Frontend delivery:** `npm run build` with `VITE_API_BASE_URL=/`, hashed `dist/assets/*` uploaded `immutable`, `index.html` `no-cache`, CloudFront invalidation. Default `*.cloudfront.net` certificate; setting `app_domain`/`api_domain` + `acm_certificate_arn` (+ optional `route53_zone_id`) switches CloudFront to ACM with TLS 1.2+ and CloudFront -> ALB to HTTPS on `api_domain`.
+- **IAM:** execution role = ECR pull + logs + `secretsmanager:GetSecretValue` on exactly 3 secrets; task role = only `sqs:SendMessage`. No static AWS credentials anywhere.
+
+### 14.6 Observability, cost and cleanup
+
+- CloudWatch log groups (14-day retention), Container Insights, ALB access logs (90-day expiry bucket), RDS error/slowquery logs.
+- Five alarms to an SNS email topic: ALB ELB 5xx, ALB target 5xx, unhealthy hosts, RDS CPU > 80%, RDS free storage < 2 GiB.
+- AWS Budgets: monthly cost budget (default 100 USD) with email alerts at 50/80/100% actual + 100% forecasted.
+- Estimated cost of the demo defaults: **~$95-105/month** (NAT ~$33, ALB ~$17-20, Fargate ~$18, RDS ~$14, Redis ~$12 optional); **~$83-93** without ElastiCache; production profile (2 tasks, Multi-AZ, 2 NAT) ~$250-350. OpenAI usage is billed separately.
+- Cleanup: `terraform -chdir=infra/terraform destroy -var-file=terraform.tfvars` removes everything with the default demo flags (ECR `force_delete`, S3 `force_destroy`, `skip_final_snapshot`, secret recovery window 0), followed by the tag-based leftovers check in `docs/aws/README.md` section 11.
+
+### 14.7 Runbook and verification
+
+Deploy steps (PowerShell, from the repo root) - full detail in [`docs/aws/README.md`](docs/aws/README.md) section 10:
+
+1. `terraform init` / `plan` / `apply` in `infra/terraform` with `terraform.tfvars` (`alert_email` required).
+2. Put the real OpenAI key: `aws secretsmanager put-secret-value --secret-id <openai_secret_arn> --secret-string "sk-..."` (Terraform creates the secret with `REPLACE_ME` and ignores later changes).
+3. Run the `db-init` task with the printed `db_bootstrap_command`.
+4. `docker build --platform linux/amd64 -t <ecr-url>:latest backend`, push, `aws ecs update-service --force-new-deployment`, `aws ecs wait services-stable`.
+5. Build the frontend with `VITE_API_BASE_URL=/`, `aws s3 sync` assets + rest with the right `Cache-Control`, `aws cloudfront create-invalidation`.
+
+| Check (no AWS account needed) | Result |
+|------|--------|
+| `infra/terraform/validate.sh` in the `hashicorp/terraform:1.9.8` image | `fmt -check` clean; `init -backend=false` installed aws **6.75.0** + random **3.9.1** from the lock file; `validate` -> `Success! The configuration is valid.` |
+| Lock file | 4 `h1:` checksums (`linux_amd64` + `windows_amd64`) |
+| `local.db_init_script` via `terraform console` | 4186 bytes, 4 `CREATE TABLE IF NOT EXISTS`, quoted heredoc intact, passes `sh -n` |
+| CloudFront SPA function | passes `node --check` |
+| Not verified | `terraform plan`/`apply`, live CloudFront/ALB/RDS, ACM/Route 53, SNS/Budgets emails, real OpenAI calls from Fargate |
+
+**Interview notes:** [`docs/interview-notes/phase-10-aws-architecture.md`](docs/interview-notes/phase-10-aws-architecture.md) (network design, OAC vs public buckets, SPA fallback, CORS/Host, ALB lockdown, RDS-managed password, db-init, ECS roles/scaling, cost, Q&A).
+
+## 15. Environment variables reference
 
 | Variable | Default | Used from |
 |----------|---------|-----------|
@@ -952,9 +1069,9 @@ All services use `restart: unless-stopped` and reach each other over the default
 | `BACKEND_PORT` / `FRONTEND_PORT` | `8080` / `3000` | Phase 9 (host ports of the Compose app containers) |
 | `FRONTEND_API_BASE_URL` | `/` | Phase 9 (build arg for `frontend/Dockerfile`; `/` = same-origin through nginx) |
 
-**Secret rules:** never commit `.env`, never put `OPENAI_API_KEY` in React code, Docker images, `application.yml` or GitHub logs. On AWS the values come from Secrets Manager.
+**Secret rules:** never commit `.env`, never put `OPENAI_API_KEY` in React code, Docker images, `application.yml` or GitHub logs. On AWS the values come from Terraform variables (non-secret settings), AWS Secrets Manager (OpenAI key, JWT secret, RDS-managed DB password) and the ECS task definition; the real OpenAI key is set with the AWS CLI after apply and never stored in Terraform state. To generate `JWT_SECRET` locally: `[Convert]::ToBase64String((1..48 | ForEach-Object { Get-Random -Max 256 }))`.
 
-## 15. Phase plan
+## 16. Phase plan
 
 See [PROGRESS.md](PROGRESS.md) for the checklist. Phases:
 

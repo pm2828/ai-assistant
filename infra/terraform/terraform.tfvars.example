@@ -1,0 +1,55 @@
+# Copy to terraform.tfvars (git-ignored) and adjust. Run with:
+#   terraform init
+#   terraform plan  -var-file=terraform.tfvars
+#   terraform apply -var-file=terraform.tfvars
+
+aws_region    = "us-east-1"
+project_name  = "ai-chatbot"
+environment   = "dev"
+
+# Required: CloudWatch alarm + AWS Budget notifications go here.
+alert_email   = "you@example.com"
+monthly_budget_usd = 100
+
+# ---- App / ECS ----
+backend_image_tag = "latest"
+openai_model      = "gpt-4o-mini"
+log_level         = "INFO"
+desired_count     = 1
+min_capacity      = 1
+max_capacity      = 4
+task_cpu          = 512
+task_memory       = 1024
+
+# ---- Data tier ----
+db_instance_class          = "db.t4g.micro"
+db_engine_version          = "8.4"
+db_allocated_storage       = 20
+db_max_allocated_storage   = 100
+db_backup_retention_days   = 7
+db_multi_az                = false   # true for production (~2x RDS cost)
+db_deletion_protection     = false   # true for production
+db_skip_final_snapshot     = true    # false for production
+enable_elasticache         = true    # false saves ~$12/month (app degrades gracefully)
+redis_node_type            = "cache.t4g.micro"
+
+# ---- Network ----
+vpc_cidr           = "10.20.0.0/16"
+single_nat_gateway = true            # false = one NAT per AZ for production HA
+
+# ---- Custom domain / TLS (all optional) ----
+# 1. Request an ACM certificate in us-east-1 for both names (e.g. app.example.com
+#    and api.example.com, or *.example.com) and validate it via DNS.
+# 2. Fill in the four values below to switch CloudFront to HTTPS on your domain
+#    and the CloudFront -> ALB origin to HTTPS (ALB listener on 443).
+app_domain          = ""
+api_domain          = ""
+acm_certificate_arn = ""
+route53_zone_id     = ""
+
+# ---- Ops ----
+cloudfront_price_class        = "PriceClass_100"
+log_retention_days            = 14
+secret_recovery_window_days   = 0     # 7-30 in production
+enable_deletion_protection    = false # true for production
+force_destroy_buckets         = true  # false for production
