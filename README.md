@@ -43,7 +43,7 @@ flowchart LR
 | AI | OpenAI Responses API, configurable model via `OPENAI_MODEL`, token usage tracking |
 | Frontend | React.js, JavaScript, Vite, Axios / Fetch |
 | Reliability | Resilience4j (retry with backoff, circuit breaker, rate limiter, bulkhead), timeouts, idempotency keys, async usage analytics (SQS + DLQ) |
-| Testing | JUnit 5, Mockito, MockMvc, Postman |
+| Testing | JUnit 5, Mockito, MockMvc, AssertJ, Testcontainers (MySQL 8.4 + Redis 7), Postman |
 | DevOps | Git, GitHub Actions, Docker, Docker Compose, SonarQube |
 | AWS | S3, CloudFront, ACM, Route 53, ECR, ECS Fargate, ALB, Auto Scaling, RDS MySQL, Secrets Manager, CloudWatch, VPC, IAM |
 | Optional | Kubernetes / EKS |
@@ -62,23 +62,31 @@ ai-assitant/
 │   └── postman/                # Postman collection (one request per endpoint)
 ├── backend/                    # Spring Boot application
 │   ├── pom.xml
-│   └── src/main/
-│       ├── java/com/example/aichatbot/
-│       │   ├── AiChatbotApplication.java
-│       │   ├── controller/     # REST controllers (ChatController, AuthController, HealthController)
-│       │   ├── service/        # business logic + @Transactional (ChatService, MessageService, AuthService, ChatListCache, SendRateLimiter)
-│       │   ├── repository/     # Spring Data JPA interfaces
-│       │   ├── entity/         # JPA entities (User, Chat, Message, IdempotencyKey)
-│       │   ├── dto/            # request/response records
-│       │   ├── config/         # OpenAIConfig, ResilienceConfig, CORS, async executor, @ConfigurationProperties
-│       │   ├── security/       # SecurityConfig, JwtService, JwtAuthenticationFilter
-│       │   ├── exception/      # custom exceptions + GlobalExceptionHandler
-│       │   ├── client/         # AiClient, OpenAIClient (HTTP), ResilientAiClient (Resilience4j guards)
-│       │   ├── analytics/      # usage events: LogUsageEventPublisher / SqsUsageEventPublisher
-│       │   └── mapper/         # entity <-> DTO mapping
-│       └── resources/
-│           ├── application.yml
-│           └── db/schema.sql   # MySQL schema (source of truth, ddl-auto=validate)
+│   └── src/
+│       ├── main/
+│       │   ├── java/com/example/aichatbot/
+│       │   │   ├── AiChatbotApplication.java
+│       │   │   ├── controller/     # REST controllers (ChatController, AuthController, HealthController)
+│       │   │   ├── service/        # business logic + @Transactional (ChatService, MessageService, AuthService, ChatListCache, SendRateLimiter)
+│       │   │   ├── repository/     # Spring Data JPA interfaces
+│       │   │   ├── entity/         # JPA entities (User, Chat, Message, IdempotencyKey)
+│       │   │   ├── dto/            # request/response records
+│       │   │   ├── config/         # OpenAIConfig, ResilienceConfig, CORS, async executor, @ConfigurationProperties
+│       │   │   ├── security/       # SecurityConfig, JwtService, JwtAuthenticationFilter
+│       │   │   ├── exception/      # custom exceptions + GlobalExceptionHandler
+│       │   │   ├── client/         # AiClient, OpenAIClient (HTTP), ResilientAiClient (Resilience4j guards)
+│       │   │   ├── analytics/      # usage events: LogUsageEventPublisher / SqsUsageEventPublisher
+│       │   │   └── mapper/         # entity <-> DTO mapping
+│       │   └── resources/
+│       │       ├── application.yml
+│       │       └── db/schema.sql   # MySQL schema (source of truth, ddl-auto=validate)
+│       └── test/java/com/example/aichatbot/     # Phase 7 tests
+│           ├── service/            # MessageServiceTest, ChatListCacheTest, SendRateLimiterTest (JUnit 5 + Mockito)
+│           ├── client/             # OpenAIClientTest, ResilientAiClientTest (JDK HttpServer stub)
+│           ├── controller/         # ChatControllerTest, AuthControllerTest (@WebMvcTest + MockMvc)
+│           ├── repository/         # RepositoryTest (@DataJpaTest + Testcontainers MySQL)
+│           ├── integration/        # ChatFlowIntegrationTest (@SpringBootTest + MySQL + Redis + AI stub)
+│           └── support/            # TestInfrastructure (singleton MySQL 8.4 + Redis 7 containers)
 └── frontend/                   # React + Vite app (scaffolded in Phase 8)
 ```
 
@@ -616,7 +624,47 @@ docker exec ai-chatbot-redis redis-cli KEYS "ratelimit:send:*"
 
 > The chat list is cached for `CHAT_LIST_CACHE_TTL` (60s); creates, sends and deletes evict it immediately.
 
-## 11. Environment variables reference
+## 11. Testing (Phase 7)
+
+Tests live in `backend/src/test/java` and are split into three layers - fast unit tests first, then web slices, then real-infrastructure tests:
+
+| Layer | Classes | Tests | Runs against |
+|-------|---------|------:|--------------|
+| Unit (JUnit 5 + Mockito) | `MessageServiceTest` 14, `OpenAIClientTest` 14, `ChatListCacheTest` 10, `ResilientAiClientTest` 8, `SendRateLimiterTest` 7 | 53 | Mocks + real Resilience4j guards; `OpenAIClient` hits a local JDK `HttpServer` stub |
+| Web slices (`@WebMvcTest` + MockMvc) | `ChatControllerTest` 21, `AuthControllerTest` 12 | 33 | Controller + validation + `GlobalExceptionHandler`; services mocked with `@MockitoBean` |
+| Repository + integration (Testcontainers) | `RepositoryTest` 11 (`@DataJpaTest`), `ChatFlowIntegrationTest` 7 (`@SpringBootTest`) | 18 | Real MySQL 8.4 (init `db/schema.sql`, `ddl-auto=validate`) + Redis 7; AI provider stubbed by a local `HttpServer` |
+
+**Total: 104 tests.**
+
+What each layer proves:
+
+- **Unit** - business rules in isolation: idempotent replay / `409` conflict / max-length key, per-user rate limit `429` + `Retry-After` (and fail-open when Redis fails), provider retry + circuit-breaker/bulkhead/rate-limiter rejections, request body and usage parsing of the Responses API, cache hit/evict/evict-after-commit.
+- **Web slice** - the HTTP contract: status codes, `ErrorResponse` shape, validation messages, JSON (de)serialization, `Idempotency-Key` header handling and `AuthenticationPrincipal` wiring, without starting JPA or Redis.
+- **Repository** - the SQL contract: derived queries, owner scoping, ordering + pagination tie-breaks, `@CreationTimestamp` columns, cascade deletes, unique constraints. Uses `TestEntityManager` + JDBC to backdate timestamps.
+- **Integration** - the full stack in one flow: register -> login (JWT) -> create chat -> cached list -> send -> provider failure recovery -> replay/conflict -> history sent to the provider -> delete cascade -> per-user rate limit -> cleanup job -> ownership isolation -> health endpoints.
+
+Supporting pieces:
+
+- `support/TestInfrastructure` starts one MySQL 8.4 and one Redis 7 container per test JVM (Testcontainers; Ryuk removes them at exit) and is shared by `RepositoryTest` and `ChatFlowIntegrationTest` via `@DynamicPropertySource`.
+- Integration classes are tagged `@Tag("integration")` and clear tables + Redis keys between tests, so test order does not matter.
+- `OpenAIClientTest` and the integration test stub `POST /v1/responses` with `com.sun.net.httpserver.HttpServer` on `127.0.0.1:0` - no external network, no API key, assertions on the exact JSON body and call count.
+
+### Commands
+
+Docker Desktop must be running for the Testcontainers layer (the first run pulls `mysql:8.4` and `redis:7-alpine`).
+
+```powershell
+cd backend
+mvn test                                   # all 104 tests (~45s warm)
+mvn test -Dtest=MessageServiceTest         # one class
+mvn test -DexcludedGroups=integration      # skip Testcontainers (unit + web slices only)
+mvn clean package                          # tests + executable jar
+```
+
+- **Postman:** [`docs/postman/ai-chatbot.postman_collection.json`](docs/postman/ai-chatbot.postman_collection.json) covers every endpoint manually (auth, chats, messages with `Idempotency-Key`, health).
+- **Interview notes:** [`docs/interview-notes/phase-7-testing.md`](docs/interview-notes/phase-7-testing.md) (test pyramid, unit vs integration trade-offs, Testcontainers, MockMvc slices, Mockito pitfalls, Q&A).
+
+## 12. Environment variables reference
 
 | Variable | Default | Used from |
 |----------|---------|-----------|
@@ -651,7 +699,7 @@ docker exec ai-chatbot-redis redis-cli KEYS "ratelimit:send:*"
 
 **Secret rules:** never commit `.env`, never put `OPENAI_API_KEY` in React code, Docker images, `application.yml` or GitHub logs. On AWS the values come from Secrets Manager.
 
-## 12. Phase plan
+## 13. Phase plan
 
 See [PROGRESS.md](PROGRESS.md) for the checklist. Phases:
 
