@@ -122,6 +122,17 @@ public class GlobalExceptionHandler {
         return build(HttpStatus.CONFLICT, ex.getMessage(), request);
     }
 
+    /**
+     * AI provider failure (not configured, timeout, upstream error or exhausted
+     * retries). Expected upstream condition, so only a warning is logged.
+     */
+    @ExceptionHandler(AiProviderException.class)
+    public ResponseEntity<ErrorResponse> handleAiProvider(AiProviderException ex,
+                                                          HttpServletRequest request) {
+        log.warn("AI provider error on {} {}: {}", request.getMethod(), request.getRequestURI(), ex.getMessage());
+        return build(ex.getStatus(), ex.getMessage(), request);
+    }
+
     /** Fallback for race conditions where the DB unique constraint fires first. */
     @ExceptionHandler(DataIntegrityViolationException.class)
     public ResponseEntity<ErrorResponse> handleDataIntegrity(DataIntegrityViolationException ex,

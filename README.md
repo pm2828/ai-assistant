@@ -142,7 +142,7 @@ All commands are run from the project root `d:\ai-assitant` unless stated otherw
 Copy-Item .env.example .env
 ```
 
-Edit `.env` and fill in `OPENAI_API_KEY` when you reach Phase 5. Keep defaults for now.
+Edit `.env` and fill in `OPENAI_API_KEY` (needed from Phase 5). Keep defaults for now.
 
 ### Step 2 - Start MySQL with Docker Compose
 
@@ -345,7 +345,7 @@ from the JWT principal (`AppUserPrincipal`) - never from the request body or que
 | `POST /api/chats` | Bearer | Optional body `{ "title": "..." }` (max 255). Missing/blank title -> `"New chat"`. -> `201` `ChatResponse` `{ id, title, createdAt, updatedAt }` |
 | `GET /api/chats?page=1&size=20` | Bearer | Current user's chats, most recently active first. `page` is 1-based, `size` 1-100 -> `200` `{ content, page, size, totalElements, totalPages, last }` |
 | `GET /api/chats/{chatId}` | Bearer | Chat metadata + all messages chronologically -> `200` `ChatDetailResponse` `{ ..., messages: [MessageResponse] }`; unknown or foreign chat -> `404` |
-| `POST /api/chats/{chatId}/messages` | Bearer | Body `{ "content": "..." }` (required, max 4000). Appends a `USER` message, bumps chat `updated_at` -> `201` `MessageResponse`. AI reply arrives in Phase 5 |
+| `POST /api/chats/{chatId}/messages` | Bearer | Body `{ "content": "..." }` (required, max 4000). Calls OpenAI with the chat history, persists `USER` + `ASSISTANT` (with token usage) atomically, bumps chat `updated_at` -> `201` `SendMessageResponse` `{ chatId, userMessage, assistantMessage }`. Provider failures persist nothing: `502` / `503` / `504` (see Section 9) |
 | `DELETE /api/chats/{chatId}` | Bearer | Deletes the chat and (by cascade) its messages -> `204`; unknown or foreign chat -> `404` |
 
 Key files:
@@ -353,22 +353,23 @@ Key files:
 | Concern | Files |
 |---------|-------|
 | Endpoints | `controller/ChatController.java`, `controller/HealthController.java` |
-| Use cases, ownership, pagination | `service/ChatService.java` |
-| DTOs | `dto/CreateChatRequest.java`, `dto/ChatResponse.java`, `dto/ChatDetailResponse.java`, `dto/SendMessageRequest.java`, `dto/MessageResponse.java`, `dto/PageResponse.java`, `dto/HealthResponse.java` |
+| Use cases, ownership, pagination | `service/ChatService.java`, `service/MessageService.java` |
+| DTOs | `dto/CreateChatRequest.java`, `dto/ChatResponse.java`, `dto/ChatDetailResponse.java`, `dto/SendMessageRequest.java`, `dto/SendMessageResponse.java`, `dto/MessageResponse.java`, `dto/PageResponse.java`, `dto/HealthResponse.java` |
 | Mapping | `mapper/ChatMapper.java`, `mapper/MessageMapper.java` |
 | Errors | `exception/BadRequestException.java`, `exception/GlobalExceptionHandler.java` |
 
 Behavior highlights:
 
 - **Ownership (IDOR protection):** every single-chat operation goes through `ChatRepository.findByIdAndOwner_Id(chatId, userId)`. Another user's chat id returns the same `404 "Chat not found"` as a non-existent id (no existence leak). Lists are scoped by `findByOwner_Id`.
-- **Sidebar ordering:** sorted by `updatedAt DESC, id DESC` (matches index `idx_chats_user_updated_at`). Sending a message calls `Chat.touch()`, so the chat jumps to the top.
+- **Sidebar ordering:** sorted by `updatedAt DESC, id DESC` (matches index `idx_chats_user_updated_at`). Sending a message persists the exchange and calls `Chat.touch()`, so the chat jumps to the top.
 - **Pagination:** API `page` is 1-based and converted to Spring's 0-based `PageRequest`; `page < 1`, `size < 1` or `size > 100` -> `400`. The response uses our own `PageResponse` record, not Spring's `PageImpl` JSON.
 - **Cascade delete:** removing a chat deletes its messages through JPA `cascade = ALL, orphanRemoval = true` and the DB `ON DELETE CASCADE` constraint.
 - **Validation & errors:** Bean Validation on DTOs -> `400` with `fieldErrors`; malformed JSON -> `400`; wrong `Content-Type` -> `415`; non-numeric path/query params -> `400`; all errors share the `ErrorResponse` JSON shape.
+- **AI replies (Phase 5):** `POST /api/chats/{chatId}/messages` calls OpenAI (Section 9). A provider failure returns `502` / `503` / `504` in the same error shape and persists neither message, so the client can retry.
 - **Postman:** [`docs/postman/ai-chatbot.postman_collection.json`](docs/postman/ai-chatbot.postman_collection.json) has one request per endpoint (plus error examples). Run `Auth / Login` first - it stores `{{token}}`; `Chats / Create chat` stores `{{chatId}}`.
 - **Interview notes:** [`docs/interview-notes/phase-4-chat-message-apis.md`](docs/interview-notes/phase-4-chat-message-apis.md) (ownership/IDOR, pagination, dirty checking, cascade, error contract).
 
-Try it (PowerShell, backend running, `alice` registered as in Section 7):
+Try it (PowerShell, backend running, `alice` registered as in Section 7). Sending a message now calls OpenAI, so the backend needs `OPENAI_API_KEY` (Section 9); without it the send request returns `503`:
 
 ```powershell
 $base = "http://localhost:8080"
@@ -392,7 +393,60 @@ Invoke-RestMethod -Uri "$base/api/chats/$($chat.id)" -Method Delete -Headers $he
 > or send `{}` as JSON. A body-less `Invoke-WebRequest` in PowerShell 5.1 sends `Content-Type: application/x-www-form-urlencoded`
 > and gets `415` - use `-ContentType "application/json" -Body "{}"` instead.
 
-## 9. Environment variables reference
+## 9. OpenAI integration (Phase 5)
+
+`POST /api/chats/{chatId}/messages` performs a full conversation turn. The browser never talks to OpenAI directly - the API key stays on the server:
+
+```mermaid
+sequenceDiagram
+    participant R as React (Phase 8) / Postman
+    participant C as ChatController
+    participant M as MessageService
+    participant DB as MySQL
+    participant O as OpenAI Responses API
+    R->>C: POST /api/chats/{chatId}/messages + Bearer JWT
+    C->>M: sendMessage(ownerId, chatId, request)
+    M->>DB: TX 1 - ownership check + load history (trim to last N)
+    M->>O: POST {OPENAI_BASE_URL}/responses {model, instructions, input, store:false}
+    O-->>M: output[].content[].text + usage {input_tokens, output_tokens, total_tokens}
+    M->>DB: TX 2 - save USER + ASSISTANT (with token usage), touch chat.updated_at
+    M-->>C: SendMessageResponse {chatId, userMessage, assistantMessage}
+    C-->>R: 201 JSON
+```
+
+Key files:
+
+| Concern | Files |
+|---------|-------|
+| Config (`app.openai.*`, defaults, validation) | `config/OpenAIConfig.java`, `application.yml`, `.env.example` |
+| Provider abstraction (Strategy pattern) | `client/AiClient.java`, `client/AiMessage.java`, `client/AiCompletion.java` |
+| OpenAI Responses API call, timeouts, retries | `client/OpenAIClient.java` |
+| Send-message use case, history, token usage | `service/MessageService.java`, `dto/SendMessageResponse.java` |
+| Error mapping (`502` / `503` / `504`) | `exception/AiProviderException.java`, `exception/GlobalExceptionHandler.java` |
+
+Behavior highlights:
+
+- **Responses API:** request `{ model, instructions: systemPrompt, input: [{ role, content }], store: false }`; reply text is the concatenation of `output_text` parts of `message` items; `usage.input_tokens` / `output_tokens` / `total_tokens` map to `promptTokens` / `completionTokens` / `totalTokens` on the assistant `Message`. User rows keep `NULL` token columns.
+- **Conversation context:** the chat's messages in chronological order plus the new user message are sent, capped at the most recent `OPENAI_MAX_HISTORY_MESSAGES` (default 20, including the pending message). MySQL keeps the full history; only the provider payload is trimmed.
+- **No DB transaction held during the HTTP call:** `MessageService` wraps DB work in two short `TransactionTemplate` blocks around the OpenAI call, so a slow provider never pins a HikariCP connection. The user and assistant messages are inserted in one transaction only after the provider succeeds - a provider failure persists nothing and the client can safely retry.
+- **Timeouts:** connection timeout on the JDK `HttpClient` and read timeout on `JdkClientHttpRequestFactory` (`OPENAI_CONNECT_TIMEOUT` / `OPENAI_READ_TIMEOUT`).
+- **Retry policy:** up to `OPENAI_MAX_RETRIES` (default 2) extra attempts for HTTP 429, 5xx and connect/read I/O errors, with exponential backoff (300ms, 600ms, ... capped at 2s) and `Retry-After` support (delta-seconds capped at 5s). Non-retryable 4xx (e.g. bad key 401), malformed JSON and responses without assistant text fail immediately.
+- **Error mapping:** all provider failures use the standard `ErrorResponse` shape. `503` = `OPENAI_API_KEY` missing ("AI provider is not configured. Set OPENAI_API_KEY.") or upstream 429 after retries; `502` = upstream 4xx / 5xx after retries / unreachable / malformed or empty reply; `504` = read timeout after retries. Upstream response bodies are never forwarded, and the API key is never logged.
+- **Security & cost:** `OPENAI_API_KEY` comes only from the environment (`.env` locally, Secrets Manager on AWS) - never from React, Docker images, `application.yml` or git. Auth, validation and ownership failures short-circuit before any provider call. Token usage is persisted per assistant message for later analytics.
+- **Interview notes:** [`docs/interview-notes/phase-5-openai-integration.md`](docs/interview-notes/phase-5-openai-integration.md) (end-to-end flow, Responses API contract, retries/timeouts, transaction boundaries, token tracking, Q&A).
+
+Try it (PowerShell, backend running with `OPENAI_API_KEY` set, `$chat` and `$headers` from Section 8):
+
+```powershell
+# Full turn: returns both persisted messages; assistantMessage carries token usage
+$exchange = Invoke-RestMethod -Uri "$base/api/chats/$($chat.id)/messages" -Method Post -Headers $headers -ContentType "application/json" `
+  -Body (@{ content = "Plan a 3-day trip to Kyoto" } | ConvertTo-Json)
+$exchange.assistantMessage
+
+# Without OPENAI_API_KEY the same call returns 503 with the standard ErrorResponse shape
+```
+
+## 10. Environment variables reference
 
 | Variable | Default | Used from |
 |----------|---------|-----------|
@@ -406,13 +460,15 @@ Invoke-RestMethod -Uri "$base/api/chats/$($chat.id)" -Method Delete -Headers $he
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Phase 5 |
 | `OPENAI_CONNECT_TIMEOUT` / `OPENAI_READ_TIMEOUT` | `5s` / `30s` | Phase 5 |
 | `OPENAI_MAX_RETRIES` | `2` | Phase 5 |
+| `OPENAI_SYSTEM_PROMPT` | `You are a helpful assistant.` | Phase 5 |
+| `OPENAI_MAX_HISTORY_MESSAGES` | `20` | Phase 5 |
 | `JWT_SECRET` | *(empty -> ephemeral dev key)* | Phase 3 |
 | `JWT_EXPIRATION` | `15m` | Phase 3 |
 | `CORS_ALLOWED_ORIGINS` | `http://localhost:5173` | Phase 3 |
 
 **Secret rules:** never commit `.env`, never put `OPENAI_API_KEY` in React code, Docker images, `application.yml` or GitHub logs. On AWS the values come from Secrets Manager.
 
-## 10. Phase plan
+## 11. Phase plan
 
 See [PROGRESS.md](PROGRESS.md) for the checklist. Phases:
 

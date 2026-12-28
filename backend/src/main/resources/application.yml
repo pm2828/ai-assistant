@@ -48,6 +48,8 @@ app:
     connect-timeout: ${OPENAI_CONNECT_TIMEOUT:5s}
     read-timeout: ${OPENAI_READ_TIMEOUT:30s}
     max-retries: ${OPENAI_MAX_RETRIES:2}
+    system-prompt: "${OPENAI_SYSTEM_PROMPT:You are a helpful assistant.}"
+    max-history-messages: ${OPENAI_MAX_HISTORY_MESSAGES:20}
   jwt:
     secret: ${JWT_SECRET:}
     expiration: ${JWT_EXPIRATION:15m}

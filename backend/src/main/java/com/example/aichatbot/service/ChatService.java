@@ -5,10 +5,7 @@ import com.example.aichatbot.dto.ChatResponse;
 import com.example.aichatbot.dto.CreateChatRequest;
 import com.example.aichatbot.dto.MessageResponse;
 import com.example.aichatbot.dto.PageResponse;
-import com.example.aichatbot.dto.SendMessageRequest;
 import com.example.aichatbot.entity.Chat;
-import com.example.aichatbot.entity.Message;
-import com.example.aichatbot.entity.MessageRole;
 import com.example.aichatbot.exception.BadRequestException;
 import com.example.aichatbot.exception.ResourceNotFoundException;
 import com.example.aichatbot.mapper.ChatMapper;
@@ -26,7 +23,8 @@ import org.springframework.transaction.annotation.Transactional;
 import java.util.List;
 
 /**
- * Chat and message use cases.
+ * Chat use cases: list, create, read and delete. Sending messages (AI call)
+ * lives in {@link MessageService}.
  *
  * <p>Every method takes the authenticated user id and looks chats up through
  * {@code findByIdAndOwner_Id}, so a user can never read, modify or delete another
@@ -90,19 +88,6 @@ public class ChatService {
                 .map(messageMapper::toResponse)
                 .toList();
         return chatMapper.toDetail(chat, messages);
-    }
-
-    /**
-     * Appends a user message to the chat and bumps the chat's {@code updated_at}.
-     * The AI reply is added in Phase 5 (OpenAI integration).
-     */
-    @Transactional
-    public MessageResponse sendMessage(Long ownerId, Long chatId, SendMessageRequest request) {
-        Chat chat = findOwnedChat(ownerId, chatId);
-        Message message = new Message(chat, MessageRole.USER, request.content().trim());
-        Message saved = messageRepository.saveAndFlush(message);
-        chat.touch();
-        return messageMapper.toResponse(saved);
     }
 
     /** Deletes a chat and (via cascade) all of its messages. */

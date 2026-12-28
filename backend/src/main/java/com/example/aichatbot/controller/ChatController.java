@@ -3,11 +3,12 @@ package com.example.aichatbot.controller;
 import com.example.aichatbot.dto.ChatDetailResponse;
 import com.example.aichatbot.dto.ChatResponse;
 import com.example.aichatbot.dto.CreateChatRequest;
-import com.example.aichatbot.dto.MessageResponse;
 import com.example.aichatbot.dto.PageResponse;
 import com.example.aichatbot.dto.SendMessageRequest;
+import com.example.aichatbot.dto.SendMessageResponse;
 import com.example.aichatbot.security.AppUserPrincipal;
 import com.example.aichatbot.service.ChatService;
+import com.example.aichatbot.service.MessageService;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -30,9 +31,11 @@ import org.springframework.web.bind.annotation.RestController;
 public class ChatController {
 
     private final ChatService chatService;
+    private final MessageService messageService;
 
-    public ChatController(ChatService chatService) {
+    public ChatController(ChatService chatService, MessageService messageService) {
         this.chatService = chatService;
+        this.messageService = messageService;
     }
 
     /** Creates a chat; the JSON body is optional ({@code {"title": "..."}}). */
@@ -58,13 +61,16 @@ public class ChatController {
         return chatService.getChat(principal.getId(), chatId);
     }
 
-    /** Appends a user message to the chat. */
+    /**
+     * Sends a user message to the AI provider, persists the user message and the
+     * assistant reply, and returns both.
+     */
     @PostMapping("/{chatId}/messages")
     @ResponseStatus(HttpStatus.CREATED)
-    public MessageResponse sendMessage(@AuthenticationPrincipal AppUserPrincipal principal,
-                                       @PathVariable Long chatId,
-                                       @Valid @RequestBody SendMessageRequest request) {
-        return chatService.sendMessage(principal.getId(), chatId, request);
+    public SendMessageResponse sendMessage(@AuthenticationPrincipal AppUserPrincipal principal,
+                                           @PathVariable Long chatId,
+                                           @Valid @RequestBody SendMessageRequest request) {
+        return messageService.sendMessage(principal.getId(), chatId, request);
     }
 
     /** Deletes a chat and all of its messages. */

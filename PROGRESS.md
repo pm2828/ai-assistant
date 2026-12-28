@@ -41,11 +41,17 @@ Update this file at the end of every phase.
 - [x] Verified: 47 checks pass (create/list/get/message/delete, pagination, validation, 415, chat ordering after touch, ownership isolation, DB cascade delete)
 
 ## Phase 5 - OpenAI integration (Section 5)
-- [ ] `OpenAIConfig` (`@ConfigurationProperties`), `OpenAIClient` (Responses API)
-- [ ] Configurable `OPENAI_MODEL`, API key via env var only
-- [ ] Connect/read timeouts, rate-limit & failure handling, retry policy
-- [ ] Token usage tracking persisted on messages
-- [ ] End-to-end chat flow explanation (React -> Spring -> OpenAI -> back)
+- [x] `OpenAIConfig` (`@ConfigurationProperties`), `OpenAIClient` (Responses API)
+      (`config/OpenAIConfig` record + `client/AiClient` interface + `client/OpenAIClient`; `systemPrompt` and `maxHistoryMessages` added to `app.openai`)
+- [x] Configurable `OPENAI_MODEL`, API key via env var only
+      (key only from `OPENAI_API_KEY`; blank key still starts the app and the send endpoint returns 503; key is sent only in the Authorization header and never logged)
+- [x] Connect/read timeouts, rate-limit & failure handling, retry policy
+      (JDK HttpClient connect timeout + `JdkClientHttpRequestFactory` read timeout; retries HTTP 429/5xx/I-O errors with exponential backoff, honouring `Retry-After`; non-retryable 4xx, malformed or incomplete responses fail fast; mapped to 502/503/504 via `AiProviderException`)
+- [x] Token usage tracking persisted on messages
+      (assistant `Message.setTokenUsage(prompt/completion/total)` from Responses `usage`; user rows stay NULL; returned in `SendMessageResponse` and chat detail)
+- [x] End-to-end chat flow explanation (React -> Spring -> OpenAI -> back)
+      (README Section 9 + `docs/interview-notes/phase-5-openai-integration.md`)
+- [x] Verified: 85 checks pass against a local Responses API stub (success + history context, 429 retry recovers, 500 x3 -> 502, 401 no retry -> 502, malformed JSON / empty output -> 502, read timeout x3 -> 504, failures persist nothing, history trimming, missing key -> 503)
 
 ## Phase 6 - Reliability & caching (Sections 12, 14)
 - [ ] Resilience4j: retry with backoff, circuit breaker, rate limiter, bulkhead

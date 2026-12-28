@@ -1,8 +1,8 @@
 {
   "info": {
     "_postman_id": "b7f1a8c4-3c1e-4f7e-9a6d-2f5e7c9a1b20",
-    "name": "AI Chatbot API (Phase 4)",
-    "description": "Chat & message endpoints with Bearer JWT auth.\n\nHow to use:\n1. Run 'Auth / Register' (once) and 'Auth / Login' - Login stores {{token}} automatically.\n2. Run 'Chats / Create chat' - it stores {{chatId}} automatically.\n3. Run the other chat requests in any order.\n\nPublic endpoints: Health, Register, Login. Everything else needs the Bearer token.",
+    "name": "AI Chatbot API (Phase 5)",
+    "description": "Chat & message endpoints with Bearer JWT auth and OpenAI replies.\n\nHow to use:\n1. Run 'Auth / Register' (once) and 'Auth / Login' - Login stores {{token}} automatically.\n2. Run 'Chats / Create chat' - it stores {{chatId}} automatically.\n3. Run the other chat requests in any order.\n\n'Send message' calls the OpenAI Responses API, so the backend needs OPENAI_API_KEY. Without it the endpoint returns 503; provider errors return 502 / 504 with the standard ErrorResponse shape.\n\nPublic endpoints: Health, Register, Login. Everything else needs the Bearer token.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "auth": {
@@ -347,8 +347,11 @@
                 "exec": [
                   "pm.test('status 201', () => pm.response.to.have.status(201));",
                   "const json = pm.response.json();",
-                  "pm.test('role is USER', () => pm.expect(json.role).to.eql('USER'));",
-                  "pm.test('content saved', () => pm.expect(json.content).to.eql('Plan a 3-day trip to Kyoto'));"
+                  "pm.test('user message saved as USER', () => pm.expect(json.userMessage.role).to.eql('USER'));",
+                  "pm.test('user content saved', () => pm.expect(json.userMessage.content).to.eql('Plan a 3-day trip to Kyoto'));",
+                  "pm.test('assistant reply present', () => pm.expect(json.assistantMessage.role).to.eql('ASSISTANT'));",
+                  "pm.test('assistant reply has content', () => pm.expect(json.assistantMessage.content).to.be.a('string').and.not.empty);",
+                  "pm.test('assistant reply has token usage', () => pm.expect(json.assistantMessage.totalTokens).to.be.a('number'));"
                 ]
               }
             }
@@ -382,7 +385,7 @@
                 "messages"
               ]
             },
-            "description": "Appends a USER message to the chat, trims it, and bumps the chat's updated_at (so it moves to the top of GET /api/chats). Expected 201 MessageResponse. Missing/blank content or > 4000 chars -> 400 with fieldErrors. Unknown/foreign chat -> 404. (The assistant reply is added in Phase 5.)"
+            "description": "Full conversation turn: trims the USER message, sends the chat history plus the new message to the OpenAI Responses API, then persists USER + ASSISTANT (with token usage) atomically and bumps the chat's updated_at (so it moves to the top of GET /api/chats). Expected 201 SendMessageResponse { chatId, userMessage, assistantMessage }. Missing/blank content or > 4000 chars -> 400 before any provider call; unknown/foreign chat -> 404. Provider failures persist nothing: not configured / 429 after retries -> 503, upstream 4xx / 5xx after retries / malformed reply -> 502, read timeout -> 504."
           },
           "response": []
         },
