@@ -2,6 +2,8 @@ package com.example.aichatbot.service;
 
 import com.example.aichatbot.config.RateLimitProperties;
 import com.example.aichatbot.exception.RateLimitExceededException;
+import com.example.aichatbot.observability.ChatbotMetrics;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
@@ -36,9 +38,12 @@ class SendRateLimiterTest {
     @Mock
     private StringRedisTemplate redis;
 
+    private final SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    private final ChatbotMetrics metrics = new ChatbotMetrics(registry);
+
     @Test
     void disabledLimitDoesNotTouchRedis() {
-        SendRateLimiter limiter = new SendRateLimiter(redis, new RateLimitProperties(0));
+        SendRateLimiter limiter = new SendRateLimiter(redis, new RateLimitProperties(0), metrics);
 
         assertThatCode(() -> limiter.checkSendAllowed(5L)).doesNotThrowAnyException();
 
@@ -47,7 +52,7 @@ class SendRateLimiterTest {
 
     @Test
     void negativeLimitIsAlsoDisabled() {
-        SendRateLimiter limiter = new SendRateLimiter(redis, new RateLimitProperties(-1));
+        SendRateLimiter limiter = new SendRateLimiter(redis, new RateLimitProperties(-1), metrics);
 
         assertThatCode(() -> limiter.checkSendAllowed(5L)).doesNotThrowAnyException();
 
@@ -56,7 +61,7 @@ class SendRateLimiterTest {
 
     @Test
     void allowsRequestsAtOrBelowTheLimit() {
-        SendRateLimiter limiter = new SendRateLimiter(redis, new RateLimitProperties(3));
+        SendRateLimiter limiter = new SendRateLimiter(redis, new RateLimitProperties(3), metrics);
         doReturn(1L, 2L, 3L).when(redis).execute(any(RedisScript.class), anyList(), any());
 
         assertThatCode(() -> {
@@ -70,7 +75,7 @@ class SendRateLimiterTest {
 
     @Test
     void usesPerUserPerMinuteKeyWithTtl() {
-        SendRateLimiter limiter = new SendRateLimiter(redis, new RateLimitProperties(30));
+        SendRateLimiter limiter = new SendRateLimiter(redis, new RateLimitProperties(30), metrics);
         doReturn(1L).when(redis).execute(any(RedisScript.class), anyList(), any());
 
         limiter.checkSendAllowed(5L);
@@ -87,7 +92,7 @@ class SendRateLimiterTest {
 
     @Test
     void rejectsRequestWhenCountExceedsLimit() {
-        SendRateLimiter limiter = new SendRateLimiter(redis, new RateLimitProperties(2));
+        SendRateLimiter limiter = new SendRateLimiter(redis, new RateLimitProperties(2), metrics);
         doReturn(3L).when(redis).execute(any(RedisScript.class), anyList(), any());
 
         assertThatThrownBy(() -> limiter.checkSendAllowed(5L))
@@ -100,16 +105,18 @@ class SendRateLimiterTest {
 
     @Test
     void failsOpenWhenRedisIsUnavailable() {
-        SendRateLimiter limiter = new SendRateLimiter(redis, new RateLimitProperties(5));
+        SendRateLimiter limiter = new SendRateLimiter(redis, new RateLimitProperties(5), metrics);
         doThrow(new RedisConnectionFailureException("redis down"))
                 .when(redis).execute(any(RedisScript.class), anyList(), any());
 
         assertThatCode(() -> limiter.checkSendAllowed(5L)).doesNotThrowAnyException();
+
+        assertThat(registry.get("chatbot.rate_limiter.fail_open").counter().count()).isEqualTo(1.0);
     }
 
     @Test
     void treatsNullScriptResultAsZeroAndAllowsRequest() {
-        SendRateLimiter limiter = new SendRateLimiter(redis, new RateLimitProperties(1));
+        SendRateLimiter limiter = new SendRateLimiter(redis, new RateLimitProperties(1), metrics);
         doReturn((Long) null).when(redis).execute(any(RedisScript.class), anyList(), any());
 
         assertThatCode(() -> limiter.checkSendAllowed(5L)).doesNotThrowAnyException();

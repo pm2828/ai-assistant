@@ -5,7 +5,9 @@ import com.example.aichatbot.config.ResilienceConfig;
 import com.example.aichatbot.config.ResilienceProperties;
 import com.example.aichatbot.exception.AiProviderException;
 import com.example.aichatbot.exception.RetryableAiProviderException;
+import com.example.aichatbot.observability.ChatbotMetrics;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
@@ -51,6 +53,8 @@ class ResilientAiClientTest {
 
         assertThat(guarded.client().createReply(CONVERSATION)).isEqualTo(REPLY);
         verify(delegate, times(1)).createReply(anyList());
+        assertThat(guarded.aiCalls("success")).isEqualTo(1.0);
+        assertThat(guarded.registry().get("chatbot.ai.latency").timer().count()).isEqualTo(1L);
     }
 
     @Test
@@ -90,6 +94,9 @@ class ResilientAiClientTest {
                     assertThat(ex.getMessage()).isEqualTo("AI provider is temporarily unavailable (HTTP 500)");
                 });
         verify(delegate, times(2)).createReply(anyList());
+        // One client-level call: exactly one outcome is recorded, regardless of internal retries.
+        assertThat(guarded.aiCalls("error")).isEqualTo(1.0);
+        assertThat(guarded.aiCalls("success")).isZero();
     }
 
     @Test
@@ -106,6 +113,8 @@ class ResilientAiClientTest {
                     assertThat(ex.getMessage()).isEqualTo("AI provider rejected the request (HTTP 401)");
                 });
         verify(delegate, times(1)).createReply(anyList());
+        assertThat(guarded.aiCalls("error")).isEqualTo(1.0);
+        assertThat(guarded.registry().get("chatbot.ai.latency").timer().count()).isZero();
     }
 
     @Test
@@ -122,6 +131,7 @@ class ResilientAiClientTest {
         }
         assertThat(guarded.circuitBreaker().getState()).isEqualTo(CircuitBreaker.State.OPEN);
         verify(delegate, times(3)).createReply(anyList());
+        assertThat(guarded.aiCalls("error")).isEqualTo(3.0);
 
         assertThatThrownBy(() -> guarded.client().createReply(CONVERSATION))
                 .isInstanceOfSatisfying(AiProviderException.class, ex -> {
@@ -130,6 +140,7 @@ class ResilientAiClientTest {
                             "AI provider is temporarily unavailable (circuit open). Please try again shortly.");
                 });
         verify(delegate, times(3)).createReply(anyList());
+        assertThat(guarded.aiCalls("circuit_open")).isEqualTo(1.0);
 
         Thread.sleep(400);
         doReturn(REPLY).when(delegate).createReply(anyList());
@@ -139,6 +150,9 @@ class ResilientAiClientTest {
 
         assertThat(guarded.client().createReply(CONVERSATION)).isEqualTo(REPLY);
         verify(delegate, times(5)).createReply(anyList());
+        assertThat(guarded.aiCalls("success")).isEqualTo(2.0);
+        assertThat(guarded.aiCalls("error")).isEqualTo(3.0);
+        assertThat(guarded.aiCalls("circuit_open")).isEqualTo(1.0);
     }
 
     @Test
@@ -154,6 +168,8 @@ class ResilientAiClientTest {
                     assertThat(ex.getMessage()).isEqualTo("Too many AI requests. Please slow down and try again.");
                 });
         verify(delegate, times(1)).createReply(anyList());
+        assertThat(guarded.aiCalls("success")).isEqualTo(1.0);
+        assertThat(guarded.aiCalls("rate_limited")).isEqualTo(1.0);
     }
 
     @Test
@@ -181,6 +197,8 @@ class ResilientAiClientTest {
 
             release.countDown();
             assertThat(first.get(5, TimeUnit.SECONDS)).isEqualTo(REPLY);
+            assertThat(guarded.aiCalls("bulkhead_full")).isEqualTo(1.0);
+            assertThat(guarded.aiCalls("success")).isEqualTo(1.0);
         } finally {
             release.countDown();
             executor.shutdownNow();
@@ -199,12 +217,15 @@ class ResilientAiClientTest {
         ResilienceProperties properties = new ResilienceProperties(
                 circuitBreakerProps, rateLimiterProps, bulkheadProps);
         CircuitBreaker circuitBreaker = resilienceConfig.openAiCircuitBreaker(properties);
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        ChatbotMetrics metrics = new ChatbotMetrics(registry);
         ResilientAiClient client = new ResilientAiClient(delegate,
                 circuitBreaker,
                 resilienceConfig.openAiRetry(openAIConfig),
                 resilienceConfig.openAiRateLimiter(properties),
-                resilienceConfig.openAiBulkhead(properties));
-        return new Guarded(client, circuitBreaker);
+                resilienceConfig.openAiBulkhead(properties),
+                metrics);
+        return new Guarded(client, circuitBreaker, registry);
     }
 
     private static ResilienceProperties.CircuitBreakerProps relaxedCircuitBreaker() {
@@ -219,6 +240,10 @@ class ResilientAiClientTest {
         return new ResilienceProperties.BulkheadProps(50, Duration.ZERO);
     }
 
-    private record Guarded(ResilientAiClient client, CircuitBreaker circuitBreaker) {
+    private record Guarded(ResilientAiClient client, CircuitBreaker circuitBreaker, SimpleMeterRegistry registry) {
+
+        double aiCalls(String outcome) {
+            return registry.get("chatbot.ai.calls").tag("outcome", outcome).counter().count();
+        }
     }
 }

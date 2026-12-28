@@ -6,7 +6,9 @@
 #   three secrets the task references (two app secrets + the RDS-managed one).
 # - Task role: the identity of the running application code. Least privilege:
 #   only sqs:SendMessage on the usage analytics queue (used by
-#   SqsUsageEventPublisher through the default AWS SDK credential chain).
+#   SqsUsageEventPublisher through the default AWS SDK credential chain) and
+#   cloudwatch:PutMetricData restricted to the application metrics namespace
+#   (Micrometer CloudWatch export, Phase 13).
 
 data "aws_iam_policy_document" "ecs_tasks_assume_role" {
   statement {
@@ -56,7 +58,7 @@ resource "aws_iam_role_policy" "ecs_execution_secrets" {
 
 resource "aws_iam_role" "ecs_task" {
   name               = "${local.name_prefix}-ecs-task"
-  description        = "Application role: publish usage events to SQS"
+  description        = "Application role: publish usage events to SQS and app metrics to CloudWatch"
   assume_role_policy = data.aws_iam_policy_document.ecs_tasks_assume_role.json
 }
 
@@ -73,4 +75,29 @@ resource "aws_iam_role_policy" "ecs_task_sqs" {
   name   = "publish-usage-events"
   role   = aws_iam_role.ecs_task.id
   policy = data.aws_iam_policy_document.ecs_task_sqs.json
+}
+
+# PutMetricData has no resource-level permissions, so the role can write to
+# "*" but only inside the application namespace (condition key
+# cloudwatch:namespace). Other namespaces and all other CloudWatch APIs stay
+# denied.
+data "aws_iam_policy_document" "ecs_task_cloudwatch" {
+  statement {
+    sid       = "PublishAppMetrics"
+    effect    = "Allow"
+    actions   = ["cloudwatch:PutMetricData"]
+    resources = ["*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "cloudwatch:namespace"
+      values   = [local.metrics_namespace]
+    }
+  }
+}
+
+resource "aws_iam_role_policy" "ecs_task_cloudwatch" {
+  name   = "publish-app-metrics"
+  role   = aws_iam_role.ecs_task.id
+  policy = data.aws_iam_policy_document.ecs_task_cloudwatch.json
 }

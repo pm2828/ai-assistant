@@ -3,8 +3,10 @@ package com.example.aichatbot.service;
 import com.example.aichatbot.config.CacheProperties;
 import com.example.aichatbot.dto.ChatResponse;
 import com.example.aichatbot.dto.PageResponse;
+import com.example.aichatbot.observability.ChatbotMetrics;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -48,13 +50,15 @@ class ChatListCacheTest {
     private ValueOperations<String, String> valueOperations;
 
     private final ObjectMapper objectMapper = new ObjectMapper().findAndRegisterModules();
+    private final SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    private final ChatbotMetrics metrics = new ChatbotMetrics(registry);
     private ChatListCache cache;
     private PageResponse<ChatResponse> page;
 
     @BeforeEach
     void setUp() {
         clearSynchronizationIfActive();
-        cache = new ChatListCache(redis, objectMapper, new CacheProperties(Duration.ofSeconds(60)));
+        cache = new ChatListCache(redis, objectMapper, new CacheProperties(Duration.ofSeconds(60)), metrics);
         LocalDateTime timestamp = LocalDateTime.of(2026, 1, 2, 3, 4, 5);
         page = new PageResponse<>(
                 List.of(new ChatResponse(1L, "Chat", timestamp, timestamp)),
@@ -78,6 +82,8 @@ class ChatListCacheTest {
         when(valueOperations.get(KEY)).thenReturn(objectMapper.writeValueAsString(page));
 
         assertThat(cache.get(7L)).contains(page);
+        assertThat(registry.get("chatbot.cache.hits").counter().count()).isEqualTo(1.0);
+        assertThat(registry.get("chatbot.cache.misses").counter().count()).isZero();
     }
 
     @Test
@@ -86,6 +92,7 @@ class ChatListCacheTest {
         when(valueOperations.get(KEY)).thenReturn(null);
 
         assertThat(cache.get(7L)).isEmpty();
+        assertThat(registry.get("chatbot.cache.misses").counter().count()).isEqualTo(1.0);
     }
 
     @Test
@@ -94,6 +101,7 @@ class ChatListCacheTest {
         when(valueOperations.get(KEY)).thenReturn("not-json");
 
         assertThat(cache.get(7L)).isEmpty();
+        assertThat(registry.get("chatbot.cache.errors").counter().count()).isEqualTo(1.0);
     }
 
     @Test
@@ -101,13 +109,14 @@ class ChatListCacheTest {
         when(redis.opsForValue()).thenThrow(new RedisConnectionFailureException("redis down"));
 
         assertThat(cache.get(7L)).isEmpty();
+        assertThat(registry.get("chatbot.cache.errors").counter().count()).isEqualTo(1.0);
     }
 
     @Test
     void put_serializesPageWithConfiguredTtl() throws Exception {
         when(redis.opsForValue()).thenReturn(valueOperations);
         ChatListCache customTtlCache = new ChatListCache(redis, objectMapper,
-                new CacheProperties(Duration.ofSeconds(120)));
+                new CacheProperties(Duration.ofSeconds(120)), metrics);
 
         customTtlCache.put(7L, page);
 
@@ -126,6 +135,7 @@ class ChatListCacheTest {
                 .when(valueOperations).set(anyString(), anyString(), any(Duration.class));
 
         assertThatCode(() -> cache.put(7L, page)).doesNotThrowAnyException();
+        assertThat(registry.get("chatbot.cache.errors").counter().count()).isEqualTo(1.0);
     }
 
     @Test
@@ -140,6 +150,7 @@ class ChatListCacheTest {
         when(redis.delete(KEY)).thenThrow(new RedisConnectionFailureException("redis down"));
 
         assertThatCode(() -> cache.evict(7L)).doesNotThrowAnyException();
+        assertThat(registry.get("chatbot.cache.errors").counter().count()).isEqualTo(1.0);
     }
 
     @Test

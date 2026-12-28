@@ -28,6 +28,7 @@ import java.util.List;
  *   <li>No HTTP session: the JWT in the {@code Authorization} header is the only identity.</li>
  *   <li>CSRF disabled because there is no cookie-based session to forge.</li>
  *   <li>Public endpoints: register, login, health/info, CORS preflight.</li>
+ *   <li>Actuator metrics, Prometheus scrape and loggers are ADMIN-only (Phase 13).</li>
  *   <li>Everything else needs a valid token; method-level role checks via {@code @PreAuthorize}.</li>
  *   <li>401/403 are rendered as JSON by dedicated handlers.</li>
  * </ul>
@@ -65,6 +66,11 @@ public class SecurityConfig {
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
                         .requestMatchers(
+                                "/actuator/metrics/**",
+                                "/actuator/prometheus",
+                                "/actuator/loggers/**"
+                        ).hasRole("ADMIN")
+                        .requestMatchers(
                                 "/api/auth/register",
                                 "/api/auth/login",
                                 "/api/health",
@@ -86,8 +92,8 @@ public class SecurityConfig {
         CorsConfiguration configuration = new CorsConfiguration();
         configuration.setAllowedOrigins(corsProperties.allowedOrigins());
         configuration.setAllowedMethods(List.of("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"));
-        configuration.setAllowedHeaders(List.of("Authorization", "Content-Type", "Accept", "Idempotency-Key"));
-        configuration.setExposedHeaders(List.of("Authorization", "Retry-After"));
+        configuration.setAllowedHeaders(List.of("Authorization", "Content-Type", "Accept", "Idempotency-Key", "X-Request-Id"));
+        configuration.setExposedHeaders(List.of("Authorization", "Retry-After", "X-Request-Id"));
         configuration.setAllowCredentials(true);
         configuration.setMaxAge(3600L);
 

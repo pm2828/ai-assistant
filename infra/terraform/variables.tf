@@ -152,6 +152,12 @@ variable "db_username" {
   default     = "chatbot_admin"
 }
 
+variable "rds_connections_alarm_threshold" {
+  description = "Average RDS DatabaseConnections per minute that triggers the connections alarm. With DB_POOL_MAX_SIZE=10 and max_capacity=4 tasks the ceiling is ~40; the default leaves headroom for the db-init task and deploys."
+  type        = number
+  default     = 60
+}
+
 # ---- Redis (ElastiCache) ----
 
 variable "enable_elasticache" {

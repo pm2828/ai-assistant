@@ -57,6 +57,17 @@
             <artifactId>spring-boot-starter-actuator</artifactId>
         </dependency>
 
+        <!-- Micrometer registries (Phase 13): /actuator/prometheus scrape endpoint
+             for local/self-hosted monitoring and CloudWatch publishing in AWS -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-registry-prometheus</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-registry-cloudwatch2</artifactId>
+        </dependency>
+
         <!-- Redis: chat list cache + per-user send rate limiter (Phase 6) -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
@@ -85,10 +96,16 @@
             <version>${resilience4j.version}</version>
         </dependency>
 
-        <!-- Optional async usage analytics to SQS + DLQ (enabled with USAGE_ANALYTICS_SQS_ENABLED=true) -->
+        <!-- AWS SDK v2: SQS usage analytics (enabled with USAGE_ANALYTICS_SQS_ENABLED=true)
+             and CloudWatch PutMetricData for the Micrometer CloudWatch registry -->
         <dependency>
             <groupId>software.amazon.awssdk</groupId>
             <artifactId>sqs</artifactId>
+            <version>${aws-sdk.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>software.amazon.awssdk</groupId>
+            <artifactId>cloudwatch</artifactId>
             <version>${aws-sdk.version}</version>
         </dependency>
 

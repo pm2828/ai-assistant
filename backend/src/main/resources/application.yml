@@ -46,15 +46,27 @@ spring:
   jackson:
     default-property-inclusion: non_null
 
-# Health/info endpoints used by Docker, ALB and ECS health checks later.
+# Health/info endpoints used by Docker, ALB and ECS health checks.
+# Metrics/prometheus/loggers are ADMIN-only (see SecurityConfig) and are how
+# operators inspect the running app (Phase 13).
 management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        include: health,info,metrics,prometheus,loggers
   endpoint:
     health:
       show-details: when_authorized
+  info:
+    env:
+      enabled: true
+
+# Shown on /actuator/info (built once; @project.version@ is filled by Maven).
+info:
+  app:
+    name: ${spring.application.name}
+    description: AI Chatbot backend
+    version: @project.version@
 
 # Application settings - bound to @ConfigurationProperties classes in later phases.
 app:
@@ -98,8 +110,21 @@ app:
   idempotency:
     retention: ${IDEMPOTENCY_RETENTION:24h}
     cleanup-cron: "${IDEMPOTENCY_CLEANUP_CRON:0 0 3 * * *}"
+  # CloudWatch metrics export (Phase 13). Off locally/on-prem; the ECS task
+  # definition sets CLOUDWATCH_METRICS_ENABLED=true and a namespace. Only
+  # chatbot.* meters are shipped. Credentials come from the ECS task role.
+  monitoring:
+    cloudwatch:
+      enabled: ${CLOUDWATCH_METRICS_ENABLED:false}
+      namespace: ${CLOUDWATCH_METRICS_NAMESPACE:AiChatbot/local}
+      step: ${CLOUDWATCH_METRICS_STEP:1m}
+      region: ${AWS_REGION:us-east-1}
 
 logging:
   level:
     root: INFO
     com.example.aichatbot: ${LOG_LEVEL_APP:DEBUG}
+  pattern:
+    # Every log line carries the per-request correlation id set by
+    # RequestLoggingFilter (empty for lines outside a request, e.g. startup).
+    level: "%5p [%X{requestId:-}]"

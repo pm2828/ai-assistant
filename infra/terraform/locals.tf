@@ -30,6 +30,10 @@ locals {
 
   backend_image_uri = "${aws_ecr_repository.backend.repository_url}:${var.backend_image_tag}"
 
+  # Custom CloudWatch namespace for application metrics (Micrometer export),
+  # the ERROR log metric filter and their alarms/dashboard widgets (Phase 13).
+  metrics_namespace = "AiChatbot/${local.name_prefix}"
+
   # Browsers send an Origin header on same-origin POSTs. CloudFront forwards it
   # to the ALB, where Spring sees the ALB origin host (not the CloudFront host)
   # and treats the request as cross-origin. Whitelisting the public CloudFront
@@ -74,6 +78,9 @@ locals {
     AWS_REGION                      = var.aws_region
     LOG_LEVEL_APP                   = var.log_level
     IDEMPOTENCY_RETENTION           = "24h"
+    # Phase 13: ship chatbot.* meters to CloudWatch through the task role.
+    CLOUDWATCH_METRICS_ENABLED   = "true"
+    CLOUDWATCH_METRICS_NAMESPACE = local.metrics_namespace
   }
 
   # One-off `db-init` ECS task: runs the same schema.sql the local MySQL

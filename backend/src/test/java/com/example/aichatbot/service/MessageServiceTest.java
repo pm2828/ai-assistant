@@ -21,11 +21,13 @@ import com.example.aichatbot.exception.IdempotencyConflictException;
 import com.example.aichatbot.exception.RateLimitExceededException;
 import com.example.aichatbot.exception.ResourceNotFoundException;
 import com.example.aichatbot.mapper.MessageMapper;
+import com.example.aichatbot.observability.ChatbotMetrics;
 import com.example.aichatbot.repository.ChatRepository;
 import com.example.aichatbot.repository.IdempotencyKeyRepository;
 import com.example.aichatbot.repository.MessageRepository;
 import com.example.aichatbot.repository.UserRepository;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -92,6 +94,8 @@ class MessageServiceTest {
     private final ObjectMapper objectMapper = new ObjectMapper().findAndRegisterModules();
 
     private MessageService service;
+    private SimpleMeterRegistry registry;
+    private ChatbotMetrics metrics;
     private User owner;
     private Chat chat;
     private AtomicLong idSeq;
@@ -99,6 +103,8 @@ class MessageServiceTest {
     @BeforeEach
     void setUp() {
         idSeq = new AtomicLong(100);
+        registry = new SimpleMeterRegistry();
+        metrics = new ChatbotMetrics(registry);
         service = newService(defaultConfig(20));
 
         lenient().when(transactionManager.getTransaction(any()))
@@ -156,6 +162,10 @@ class MessageServiceTest {
         assertThat(event.completionTokens()).isEqualTo(11);
         assertThat(event.totalTokens()).isEqualTo(18);
         assertThat(event.occurredAt()).isNotNull();
+
+        assertThat(registry.get("chatbot.messages.sent").counter().count()).isEqualTo(1.0);
+        assertThat(registry.get("chatbot.tokens.prompt").counter().count()).isEqualTo(7.0);
+        assertThat(registry.get("chatbot.tokens.completion").counter().count()).isEqualTo(11.0);
     }
 
     @Test
@@ -211,6 +221,7 @@ class MessageServiceTest {
         verify(usageEventPublisher, never()).publish(any());
         verify(idempotencyKeyRepository, never()).saveAndFlush(any(IdempotencyKey.class));
         assertThat(chat.getUpdatedAt()).isNull();
+        assertThat(registry.get("chatbot.messages.sent").counter().count()).isZero();
     }
 
     @Test
@@ -244,6 +255,8 @@ class MessageServiceTest {
         assertThat(row.getChatId()).isEqualTo(42L);
         assertThat(row.getRequestHash()).isEqualTo(sha256("42\nHi"));
         assertThat(row.getResponseBody()).contains("\"content\":\"Hello!\"");
+        assertThat(registry.get("chatbot.messages.sent").counter().count()).isEqualTo(1.0);
+        assertThat(registry.get("chatbot.messages.replayed").counter().count()).isEqualTo(1.0);
     }
 
     @Test
@@ -262,6 +275,7 @@ class MessageServiceTest {
         verify(messageRepository, times(2)).saveAndFlush(any(Message.class));
         verify(chatListCache, times(1)).evict(7L);
         verify(usageEventPublisher, times(1)).publish(any(UsageEvent.class));
+        assertThat(registry.get("chatbot.idempotency.conflicts").counter().count()).isEqualTo(1.0);
     }
 
     @Test
@@ -322,6 +336,7 @@ class MessageServiceTest {
         verify(messageRepository, never()).saveAndFlush(any(Message.class));
         verify(chatListCache, never()).evict(any());
         verify(usageEventPublisher, never()).publish(any());
+        assertThat(registry.get("chatbot.send.rate_limited").counter().count()).isEqualTo(1.0);
     }
 
     @Test
@@ -376,6 +391,9 @@ class MessageServiceTest {
         verify(aiClient, times(1)).createReply(anyList());
         verify(chatListCache).evict(7L);
         verify(usageEventPublisher, never()).publish(any());
+        // The losing duplicate replays the winner; the winner's exchange was already counted.
+        assertThat(registry.get("chatbot.messages.replayed").counter().count()).isEqualTo(1.0);
+        assertThat(registry.get("chatbot.messages.sent").counter().count()).isZero();
     }
 
     @Test
@@ -395,7 +413,7 @@ class MessageServiceTest {
     private MessageService newService(OpenAIConfig config) {
         return new MessageService(chatRepository, messageRepository, idempotencyKeyRepository,
                 userRepository, messageMapper, aiClient, config, sendRateLimiter, chatListCache,
-                usageEventPublisher, objectMapper, transactionManager);
+                usageEventPublisher, objectMapper, transactionManager, metrics);
     }
 
     private static OpenAIConfig defaultConfig(int maxHistoryMessages) {

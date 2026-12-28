@@ -753,7 +753,7 @@ once. A 401 on any authenticated call logs the user out through `UNAUTHORIZED_EV
 
 ## 11. Configuration surface (internal keys)
 
-Bound from `application.yml` / environment (full env var table in README Section 17):
+Bound from `application.yml` / environment (full env var table in README Section 18):
 
 | Key | Class | Default | Used by |
 |-----|-------|---------|---------|
@@ -765,6 +765,7 @@ Bound from `application.yml` / environment (full env var table in README Section
 | `app.rate-limit.send-per-minute` | `RateLimitProperties` | 30 (`0` disables) | `SendRateLimiter` |
 | `app.idempotency.retention` / `cleanup-cron` | `IdempotencyProperties` | 24h / `0 0 3 * * *` | `IdempotencyCleanupJob` |
 | `app.analytics.sqs-enabled` / `queue-url` / `aws-region` | `AnalyticsProperties` | false / empty / `us-east-1` | `SqsUsageEventPublisher` |
+| `app.monitoring.cloudwatch.*` | `MonitoringProperties` | Phase 13: enabled `false` (`CLOUDWATCH_METRICS_ENABLED`), namespace `AiChatbot/local`, step `1m` (clamped >= 1 min), region `AWS_REGION` -> `us-east-1` | `CloudWatchMetricsConfig` (`CloudWatchMeterRegistry`) |
 | `app.jwt.*` | `JwtProperties` | secret from `JWT_SECRET` (ephemeral dev key if blank), expiration 15m; issuer `ai-chatbot` is hardcoded in `JwtService` | `JwtService` |
 | `app.cors.allowed-origins` | `CorsProperties` | `http://localhost:5173` | `SecurityConfig` |
 | `analyticsExecutor` (hardcoded in `AsyncConfig`) | `AsyncConfig` | core 1, max 2, queue 200, `analytics-` prefix, wait on shutdown, 5s await | `@Async("analyticsExecutor")` |
@@ -794,7 +795,7 @@ delegates to a service.
 | Analytics executor small, one SQS call per event | `AsyncConfig`, `SqsUsageEventPublisher` | Events dropped at high throughput | Batch `sendMessageBatch`, bigger queue/executor |
 | Synchronous send | `MessageService.sendMessage` | Threads held for provider latency | Async job pipeline (`202` + SQS + worker + polling/SSE) - HLD tier 3 |
 | No schema migration tool | `schema.sql` + `ddl-auto=validate` | Schema evolution manual | Flyway/Liquibase with expand-contract |
-| No request correlation id / tracing | all layers | Hard to correlate CloudFront/ALB and app logs | MDC request id filter + OpenTelemetry (Phase 13) |
+| No distributed tracing | all layers | Request correlation exists via `X-Request-Id` / MDC (Phase 13), but browser -> API -> OpenAI spans are not traced | OpenTelemetry / ADOT instrumentation (roadmap) |
 | Retry envelope can exceed edge timeouts | `OpenAIConfig` retries vs CloudFront/axios 60s | Client timeout while provider finishes; safe via idempotency | Cap total attempt time or stream/async |
 | Login has no edge rate limit | `/api/auth/login` | Credential stuffing | AWS WAF rate-based rule + app-side per-IP limiter |
 

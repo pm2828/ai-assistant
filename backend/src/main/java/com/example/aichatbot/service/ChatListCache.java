@@ -3,6 +3,7 @@ package com.example.aichatbot.service;
 import com.example.aichatbot.config.CacheProperties;
 import com.example.aichatbot.dto.ChatResponse;
 import com.example.aichatbot.dto.PageResponse;
+import com.example.aichatbot.observability.ChatbotMetrics;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
@@ -38,21 +39,32 @@ public class ChatListCache {
     private final StringRedisTemplate redis;
     private final ObjectMapper objectMapper;
     private final CacheProperties cacheProperties;
+    private final ChatbotMetrics metrics;
 
-    public ChatListCache(StringRedisTemplate redis, ObjectMapper objectMapper, CacheProperties cacheProperties) {
+    public ChatListCache(StringRedisTemplate redis, ObjectMapper objectMapper,
+                         CacheProperties cacheProperties, ChatbotMetrics metrics) {
         this.redis = redis;
         this.objectMapper = objectMapper;
         this.cacheProperties = cacheProperties;
+        this.metrics = metrics;
     }
 
     public Optional<PageResponse<ChatResponse>> get(Long userId) {
         try {
             String json = redis.opsForValue().get(key(userId));
             if (json == null) {
+                metrics.recordCacheMiss();
                 return Optional.empty();
             }
-            return Optional.ofNullable(objectMapper.readValue(json, PAGE_TYPE));
+            PageResponse<ChatResponse> page = objectMapper.readValue(json, PAGE_TYPE);
+            if (page == null) {
+                metrics.recordCacheMiss();
+                return Optional.empty();
+            }
+            metrics.recordCacheHit();
+            return Optional.of(page);
         } catch (Exception ex) {
+            metrics.recordCacheError();
             log.warn("Redis chat-list cache read failed for user {}: {}", userId, ex.getMessage());
             return Optional.empty();
         }
@@ -62,6 +74,7 @@ public class ChatListCache {
         try {
             redis.opsForValue().set(key(userId), objectMapper.writeValueAsString(chatPage), cacheProperties.chatListTtl());
         } catch (Exception ex) {
+            metrics.recordCacheError();
             log.warn("Redis chat-list cache write failed for user {}: {}", userId, ex.getMessage());
         }
     }
@@ -70,6 +83,7 @@ public class ChatListCache {
         try {
             redis.delete(key(userId));
         } catch (Exception ex) {
+            metrics.recordCacheError();
             log.warn("Redis chat-list cache evict failed for user {}: {}", userId, ex.getMessage());
         }
     }

@@ -15,8 +15,10 @@ import com.example.aichatbot.entity.Message;
 import com.example.aichatbot.entity.MessageRole;
 import com.example.aichatbot.exception.BadRequestException;
 import com.example.aichatbot.exception.IdempotencyConflictException;
+import com.example.aichatbot.exception.RateLimitExceededException;
 import com.example.aichatbot.exception.ResourceNotFoundException;
 import com.example.aichatbot.mapper.MessageMapper;
+import com.example.aichatbot.observability.ChatbotMetrics;
 import com.example.aichatbot.repository.ChatRepository;
 import com.example.aichatbot.repository.IdempotencyKeyRepository;
 import com.example.aichatbot.repository.MessageRepository;
@@ -79,6 +81,7 @@ public class MessageService {
     private final UsageEventPublisher usageEventPublisher;
     private final ObjectMapper objectMapper;
     private final TransactionTemplate transactionTemplate;
+    private final ChatbotMetrics metrics;
 
     public MessageService(ChatRepository chatRepository,
                           MessageRepository messageRepository,
@@ -91,7 +94,8 @@ public class MessageService {
                           ChatListCache chatListCache,
                           UsageEventPublisher usageEventPublisher,
                           ObjectMapper objectMapper,
-                          PlatformTransactionManager transactionManager) {
+                          PlatformTransactionManager transactionManager,
+                          ChatbotMetrics metrics) {
         this.chatRepository = chatRepository;
         this.messageRepository = messageRepository;
         this.idempotencyKeyRepository = idempotencyKeyRepository;
@@ -104,6 +108,7 @@ public class MessageService {
         this.usageEventPublisher = usageEventPublisher;
         this.objectMapper = objectMapper;
         this.transactionTemplate = new TransactionTemplate(transactionManager);
+        this.metrics = metrics;
     }
 
     public SendMessageResponse sendMessage(Long ownerId,
@@ -132,7 +137,12 @@ public class MessageService {
         }
 
         // Per-user limit, checked after the replay check so idempotent retries use no quota.
-        sendRateLimiter.checkSendAllowed(ownerId);
+        try {
+            sendRateLimiter.checkSendAllowed(ownerId);
+        } catch (RateLimitExceededException ex) {
+            metrics.recordSendRateLimited();
+            throw ex;
+        }
 
         // External call outside any transaction (guarded by Resilience4j in ResilientAiClient).
         AiCompletion completion = aiClient.createReply(plan.history());
@@ -156,6 +166,7 @@ public class MessageService {
             return winner;
         }
 
+        metrics.recordExchange(completion.promptTokens(), completion.completionTokens());
         chatListCache.evict(ownerId);
         publishUsageEvent(ownerId, response);
         return response;
@@ -215,11 +226,14 @@ public class MessageService {
     /** Returns the stored response, or fails with 409 when the key was used for another request. */
     private SendMessageResponse replay(IdempotencyKey stored, String requestHash) {
         if (!stored.getRequestHash().equals(requestHash)) {
+            metrics.recordIdempotencyConflict();
             throw new IdempotencyConflictException(
                     "Idempotency-Key '" + stored.getIdempotencyKey() + "' was already used with a different request");
         }
         try {
-            return objectMapper.readValue(stored.getResponseBody(), SendMessageResponse.class);
+            SendMessageResponse storedResponse = objectMapper.readValue(stored.getResponseBody(), SendMessageResponse.class);
+            metrics.recordReplay();
+            return storedResponse;
         } catch (JsonProcessingException ex) {
             throw new IllegalStateException("Stored idempotency response is unreadable", ex);
         }

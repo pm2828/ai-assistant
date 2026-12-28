@@ -2,6 +2,7 @@ package com.example.aichatbot.service;
 
 import com.example.aichatbot.config.RateLimitProperties;
 import com.example.aichatbot.exception.RateLimitExceededException;
+import com.example.aichatbot.observability.ChatbotMetrics;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -41,10 +42,12 @@ public class SendRateLimiter {
 
     private final StringRedisTemplate redis;
     private final RateLimitProperties properties;
+    private final ChatbotMetrics metrics;
 
-    public SendRateLimiter(StringRedisTemplate redis, RateLimitProperties properties) {
+    public SendRateLimiter(StringRedisTemplate redis, RateLimitProperties properties, ChatbotMetrics metrics) {
         this.redis = redis;
         this.properties = properties;
+        this.metrics = metrics;
     }
 
     /**
@@ -63,6 +66,7 @@ public class SendRateLimiter {
             Long result = redis.execute(INCR_WITH_EXPIRE, List.of(key), KEY_TTL_SECONDS);
             count = result == null ? 0L : result;
         } catch (Exception ex) {
+            metrics.recordRateLimiterFailOpen();
             log.warn("Redis send rate limiter unavailable, allowing request for user {}: {}", userId, ex.getMessage());
             return;
         }

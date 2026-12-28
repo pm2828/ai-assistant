@@ -52,6 +52,7 @@ flowchart LR
 | AI | OpenAI Responses API, configurable model via `OPENAI_MODEL`, token usage tracking |
 | Frontend | React 19, JavaScript (JSX), Vite 7, React Router 7, Axios |
 | Reliability | Resilience4j (retry with backoff, circuit breaker, rate limiter, bulkhead), timeouts, idempotency keys, async usage analytics (SQS + DLQ) |
+| Observability | Micrometer (Prometheus + CloudWatch registries), Spring Boot Actuator, CloudWatch Logs / Metrics / Alarms / Dashboard, SNS email alerts, MDC request correlation (`X-Request-Id`) |
 | Testing | JUnit 5, Mockito, MockMvc, AssertJ, Testcontainers (MySQL 8.4 + Redis 7), Postman |
 | DevOps | Git, GitHub Actions (CI + CD via OIDC), Docker, Docker Compose, nginx, SonarQube, Terraform 1.9+ (AWS provider ~> 6.0) |
 | AWS | VPC (public/private-app/private-db subnets, IGW, NAT), S3 + OAC, CloudFront, ACM, Route 53 (optional), ECR, ECS Fargate, ALB, Application Auto Scaling, RDS MySQL, ElastiCache Redis (optional), Secrets Manager, CloudWatch, SNS, SQS, IAM roles + GitHub OIDC, AWS Budgets |
@@ -72,10 +73,12 @@ ai-assitant/
 │   ├── aws/                    # AWS architecture, deploy runbook, cost & cleanup (Phase 10)
 │   ├── cicd/                   # CI/CD setup, OIDC and pipeline troubleshooting (Phase 11)
 │   ├── design/                 # system design: HLD (scaling, capacity) + LLD (classes, sequences, patterns) - Phase 12
+│   ├── monitoring/             # metrics catalog, Actuator access, CloudWatch alarms/dashboard (Phase 13)
+│   ├── operations/             # incident playbook: severity, runbooks RB1-RB11, Logs Insights queries (Phase 13)
 │   ├── interview-notes/        # per-phase interview study notes
 │   └── postman/                # Postman collection (one request per endpoint)
 ├── infra/
-│   └── terraform/              # AWS infrastructure as code (Phase 10) + GitHub OIDC deploy role (Phase 11)
+│   └── terraform/              # AWS infrastructure as code (Phase 10), GitHub OIDC deploy role (Phase 11), CloudWatch dashboard + alarms (Phase 13)
 ├── backend/                    # Spring Boot application
 │   ├── Dockerfile              # multi-stage Maven -> JRE 17 alpine, non-root (Phase 9)
 │   ├── .dockerignore
@@ -89,21 +92,24 @@ ai-assitant/
 │       │   │   ├── repository/     # Spring Data JPA interfaces
 │       │   │   ├── entity/         # JPA entities (User, Chat, Message, IdempotencyKey)
 │       │   │   ├── dto/            # request/response records
-│       │   │   ├── config/         # OpenAIConfig, ResilienceConfig, CORS, async executor, @ConfigurationProperties
+│       │   │   ├── config/         # OpenAIConfig, ResilienceConfig, CORS, async executor, MonitoringProperties, CloudWatchMetricsConfig
 │       │   │   ├── security/       # SecurityConfig, JwtService, JwtAuthenticationFilter
 │       │   │   ├── exception/      # custom exceptions + GlobalExceptionHandler
 │       │   │   ├── client/         # AiClient, OpenAIClient (HTTP), ResilientAiClient (Resilience4j guards)
 │       │   │   ├── analytics/      # usage events: LogUsageEventPublisher / SqsUsageEventPublisher
+│       │   │   ├── observability/  # ChatbotMetrics (Micrometer meters), RequestLoggingFilter (X-Request-Id + MDC)
 │       │   │   └── mapper/         # entity <-> DTO mapping
 │       │   └── resources/
 │       │       ├── application.yml
 │       │       └── db/schema.sql   # MySQL schema (source of truth, ddl-auto=validate)
-│       └── test/java/com/example/aichatbot/     # Phase 7 tests
+│       └── test/java/com/example/aichatbot/     # Phase 7 tests (+ Phase 13 observability tests)
 │           ├── service/            # MessageServiceTest, ChatListCacheTest, SendRateLimiterTest (JUnit 5 + Mockito)
 │           ├── client/             # OpenAIClientTest, ResilientAiClientTest (JDK HttpServer stub)
+│           ├── config/             # MonitoringPropertiesTest (CloudWatch defaults + step clamping)
+│           ├── observability/      # ChatbotMetricsTest, RequestLoggingFilterTest
 │           ├── controller/         # ChatControllerTest, AuthControllerTest (@WebMvcTest + MockMvc)
 │           ├── repository/         # RepositoryTest (@DataJpaTest + Testcontainers MySQL)
-│           ├── integration/        # ChatFlowIntegrationTest (@SpringBootTest + MySQL + Redis + AI stub)
+│           ├── integration/        # ChatFlowIntegrationTest, ObservabilityIntegrationTest (@SpringBootTest + MySQL + Redis + AI stub)
 │           └── support/            # TestInfrastructure (singleton MySQL 8.4 + Redis 7 containers)
 └── frontend/                   # React 19 + Vite 7 SPA (Phase 8)
     ├── Dockerfile              # node:22 build -> nginx:1.27 static + /api proxy (Phase 9)
@@ -912,7 +918,7 @@ All services use `restart: unless-stopped` and reach each other over the default
 
 ### 13.5 Configuration in Compose
 
-- `docker-compose.yml` passes every backend setting from the root `.env` with a default (`${OPENAI_MODEL:-gpt-4o-mini}`, ...), mirroring Section 17. `DB_URL` and `REDIS_HOST` are **fixed in the compose file** to `mysql` and `redis`: inside a container `localhost` is the container itself, not the host.
+- `docker-compose.yml` passes every backend setting from the root `.env` with a default (`${OPENAI_MODEL:-gpt-4o-mini}`, ...), mirroring Section 18. `DB_URL` and `REDIS_HOST` are **fixed in the compose file** to `mysql` and `redis`: inside a container `localhost` is the container itself, not the host.
 - `.env` is read by Compose for interpolation only; it is never copied into an image.
 - Frontend build arg `FRONTEND_API_BASE_URL` (default `/`) controls the API base URL inlined into the bundle. `/` means same-origin; set it to e.g. `http://localhost:8080` only if the browser should call the backend directly (then add `http://localhost:3000` to `CORS_ALLOWED_ORIGINS`).
 - Extra host ports: `BACKEND_PORT` and `FRONTEND_PORT` in `.env` (defaults `8080` and `3000`).
@@ -947,7 +953,7 @@ The production target from Section 1 is defined as code in [`infra/terraform/`](
 | `ecr.tf`, `ecs.tf`, `alb.tf` | Backend repository, ECS cluster/task/service + Auto Scaling, ALB + target group + listeners + header rule |
 | `storage.tf`, `cloudfront.tf` | Private frontend bucket + OAC policy, ALB log bucket, CloudFront distribution + SPA rewrite function, optional ACM aliases + Route 53 records |
 | `cicd.tf` | GitHub OIDC provider, trust policy and least-privilege deploy role for the CD workflow (Phase 11) |
-| `monitoring.tf`, `budget.tf`, `outputs.tf` | Log groups, SNS + 5 alarms, monthly AWS Budget with email alerts, outputs incl. `db_bootstrap_command`, `github_actions_role_arn` |
+| `monitoring.tf`, `dashboard.tf`, `budget.tf`, `outputs.tf` | Log groups, SNS + 14 alarms (12 without Redis), ERROR log metric filter, CloudWatch dashboard (Phase 13), monthly AWS Budget with email alerts, outputs incl. `db_bootstrap_command`, `github_actions_role_arn`, `cloudwatch_dashboard_url`, `metrics_namespace` |
 | `validate.sh`, `.terraform.lock.hcl`, `terraform.tfvars.example`, `backend.tf.example` | Static check, provider checksums (aws 6.75.0 / random 3.9.1), sample variables, optional S3 remote state |
 
 ### 14.2 Network and security groups
@@ -1001,7 +1007,7 @@ flowchart TB
 - **RDS MySQL 8.4** in the isolated subnets, `publicly_accessible = false`, gp3 20 -> 100 GiB autoscaling, encrypted, 7-day automated backups (03:00-04:00 UTC), maintenance window, error + slowquery logs exported. `manage_master_user_password = true` lets RDS create/rotate the password in Secrets Manager - no DB password in code, variables or state. Demo defaults: `db.t4g.micro`, single-AZ, `skip_final_snapshot = true`; production flips `db_multi_az`, `db_deletion_protection`, `db_skip_final_snapshot`.
 - **Schema bootstrap.** RDS has no init-script hook and Hibernate uses `ddl-auto=validate`, so `db_init.tf` defines a one-off Fargate task (`public.ecr.aws/docker/library/mysql:8.4`) that pipes `backend/src/main/resources/db/schema.sql` (read directly by Terraform via `file()`, same source of truth as local) through a quoted heredoc into `mysql`. It is idempotent (`CREATE TABLE IF NOT EXISTS`) and run via `terraform output -raw db_bootstrap_command`.
 - **ElastiCache Redis** is optional (`enable_elasticache=false` saves ~$12/month): the app's cache and rate limiter fail open and the Redis health indicator is disabled.
-- **SQS** usage queue + DLQ (redrive after 5 receives, 4-day retention, SSE-SQS) wired to the existing `SqsUsageEventPublisher`; the task role can only `sqs:SendMessage`.
+- **SQS** usage queue + DLQ (redrive after 5 receives, 4-day retention, SSE-SQS) wired to the existing `SqsUsageEventPublisher`; the task role can `sqs:SendMessage` on that queue and, since Phase 13, `cloudwatch:PutMetricData` for the `AiChatbot/<prefix>` namespace only.
 
 ### 14.5 Compute and delivery
 
@@ -1010,14 +1016,14 @@ flowchart TB
 - **Deployments:** rolling 100-200% with deregistration delay 30 s and `stopTimeout = 30`; deployment circuit breaker with rollback; `wait_for_steady_state = false` so the first apply works before the image/schema exist.
 - **Auto Scaling:** Application Auto Scaling target tracking on service CPU 60% and memory 75%, min 1 / max 4 tasks; `desired_count` is ignored after creation because Auto Scaling owns it.
 - **Frontend delivery:** `npm run build` with `VITE_API_BASE_URL=/`, hashed `dist/assets/*` uploaded `immutable`, `index.html` `no-cache`, CloudFront invalidation. Default `*.cloudfront.net` certificate; setting `app_domain`/`api_domain` + `acm_certificate_arn` (+ optional `route53_zone_id`) switches CloudFront to ACM with TLS 1.2+ and CloudFront -> ALB to HTTPS on `api_domain`.
-- **IAM:** execution role = ECR pull + logs + `secretsmanager:GetSecretValue` on exactly 3 secrets; task role = only `sqs:SendMessage`. No static AWS credentials anywhere. The GitHub Actions deploy role (`cicd.tf`) follows the same principle: OIDC federation instead of keys (Section 15).
+- **IAM:** execution role = ECR pull + logs + `secretsmanager:GetSecretValue` on exactly 3 secrets; task role = `sqs:SendMessage` on the usage queue + `cloudwatch:PutMetricData` conditioned on `cloudwatch:namespace = AiChatbot/<prefix>` (Phase 13). No static AWS credentials anywhere. The GitHub Actions deploy role (`cicd.tf`) follows the same principle: OIDC federation instead of keys (Section 15).
 
 ### 14.6 Observability, cost and cleanup
 
-- CloudWatch log groups (14-day retention), Container Insights, ALB access logs (90-day expiry bucket), RDS error/slowquery logs.
-- Five alarms to an SNS email topic: ALB ELB 5xx, ALB target 5xx, unhealthy hosts, RDS CPU > 80%, RDS free storage < 2 GiB.
+- CloudWatch log groups (14-day retention), Container Insights, ALB access logs (90-day expiry bucket), RDS error/slowquery logs, `X-Request-Id` correlation on every log line (Phase 13).
+- `chatbot.*` business/resilience metrics (Micrometer) exposed on `/actuator/metrics` + `/actuator/prometheus` (ADMIN only) and exported to the CloudWatch namespace `AiChatbot/<prefix>`; an ERROR log metric filter feeds `BackendErrors`; a dashboard (`<prefix>-overview`) and 14 alarms (12 with ElastiCache disabled) publish to an SNS email topic - details in Section 17.
 - AWS Budgets: monthly cost budget (default 100 USD) with email alerts at 50/80/100% actual + 100% forecasted.
-- Estimated cost of the demo defaults: **~$95-105/month** (NAT ~$33, ALB ~$17-20, Fargate ~$18, RDS ~$14, Redis ~$12 optional); **~$83-93** without ElastiCache; production profile (2 tasks, Multi-AZ, 2 NAT) ~$250-350. OpenAI usage is billed separately.
+- Estimated cost of the demo defaults: **~$100-111/month** (NAT ~$33, ALB ~$17-20, Fargate ~$18, RDS ~$14, Redis ~$12 optional, CloudWatch ~$6-8 incl. the dashboard and custom metrics); **~$88-99** without ElastiCache; production profile (2 tasks, Multi-AZ, 2 NAT) ~$250-350. OpenAI usage is billed separately.
 - Cleanup: `terraform -chdir=infra/terraform destroy -var-file=terraform.tfvars` removes everything with the default demo flags (ECR `force_delete`, S3 `force_destroy`, `skip_final_snapshot`, secret recovery window 0), followed by the tag-based leftovers check in `docs/aws/README.md` section 11.
 
 ### 14.7 Runbook and verification
@@ -1205,7 +1211,60 @@ As built: rolling ECS deployment (100-200%), ALB health checks `/actuator/health
 
 **Interview notes:** [`docs/interview-notes/phase-12-system-design.md`](docs/interview-notes/phase-12-system-design.md) (capacity math, bottlenecks, scaling playbook, deploy without downtime, Q&A).
 
-## 17. Environment variables reference
+## 17. Monitoring, logging & incident response (Phase 13)
+
+Phase 13 makes the running application observable: business and resilience counters are published with Micrometer (Actuator Prometheus scrape + CloudWatch custom namespace), every log line carries the request's `X-Request-Id`, and the infrastructure as code adds a dashboard, 14 alarms and an ERROR log metric filter on top of the Phase 10 baseline. No API contract changed.
+
+| Document | What it covers |
+|----------|----------------|
+| [`docs/monitoring/README.md`](docs/monitoring/README.md) | Signal map, `ChatbotMetrics` meter catalog, `RequestLoggingFilter` behaviour, Actuator access matrix (401/403/200), Prometheus vs CloudWatch names, CloudWatch export config, 14 alarms + dashboard rows, local verification, gaps |
+| [`docs/operations/incident-playbook.md`](docs/operations/incident-playbook.md) | Severity matrix, triage flow, 11 runbooks (RB1-RB11) with diagnose/mitigate/verify/prevent PowerShell commands, Logs Insights query library Q1-Q10, postmortem template, alert hygiene |
+| [`docs/interview-notes/phase-13-monitoring-logging.md`](docs/interview-notes/phase-13-monitoring-logging.md) | Three pillars, golden signals/RED, Micrometer registries and naming, metric design choices, MDC/log injection, IaC alarm design, the test-side `@AutoConfigureObservability` gotcha, incident response, 18 Q&As, pitfalls |
+
+> **Status:** validated locally (`mvn -B test` -> **122 tests, 0 failures**; `terraform validate` -> success). **Not verified live:** no AWS account was used - `PutMetricData` from Fargate, SNS alarm emails, the rendered dashboard and the log metric filter are untested in a real account. There is **no distributed tracing** and no Prometheus/Grafana server; `/actuator/prometheus` is ready for a scrape.
+
+### 17.1 What is measured
+
+| Signal | Where it comes from |
+|--------|---------------------|
+| Traffic / business | `chatbot.messages.sent`, `chatbot.tokens.prompt/completion`, `chatbot.messages.replayed`, `chatbot.idempotency.conflicts`, `chatbot.send.rate_limited` |
+| AI provider | `chatbot.ai.calls` tagged `outcome` (`success`, `error`, `circuit_open`, `bulkhead_full`, `rate_limited` - all pre-registered), `chatbot.ai.latency` timer (successful calls) |
+| Cache / degradation | `chatbot.cache.hits/misses/errors`, `chatbot.rate_limiter.fail_open` |
+| Unexpected errors | `ERROR` log lines -> log metric filter -> `BackendErrors` in the custom namespace |
+| Request correlation | `RequestLoggingFilter` (highest precedence): safe `X-Request-Id` or UUID, echoed header, MDC `requestId` in the log pattern `%5p [%X{requestId:-}]`, one `METHOD PATH -> status in N ms` line per request; no headers, bodies or query strings |
+
+Flow: `ChatbotMetrics` -> `MeterRegistry` (composite) -> `SimpleMeterRegistry` (`/actuator/metrics`), `PrometheusMeterRegistry` (`/actuator/prometheus`), `CloudWatchMeterRegistry` (only when `app.monitoring.cloudwatch.enabled=true`, which Terraform sets). A `MeterFilter` exports only `chatbot.*` meters to CloudWatch; step is clamped to >= 1 minute. Metrics are incremented in `MessageService`, `ChatListCache`, `SendRateLimiter` and `ResilientAiClient` (success, `bulkhead_full`, `rate_limited`, `circuit_open`, `error`).
+
+Actuator access: `/actuator/health` and `/actuator/info` public (ALB/ECS probes), `/actuator/metrics/**`, `/actuator/prometheus`, `/actuator/loggers/**` require `ROLE_ADMIN` (401 anonymous, 403 USER, 200 ADMIN); `health` details only for authorized callers; `env`, `configprops`, `heapdump`, `threaddump` are not exposed. CloudFront routes only `/api/*` to the ALB, so `/actuator/*` is not reachable through the public edge.
+
+### 17.2 Alarms and dashboard
+
+14 alarms (`monitoring.tf`, 12 when `enable_elasticache=false`), all to the SNS topic `ai-chatbot-<env>-alarms` with an email subscription for `alert_email` (`treat_missing_data = notBreaching`):
+
+| Group | Alarms |
+|-------|--------|
+| Edge | `alb-elb-5xx`, `alb-target-5xx`, `unhealthy-hosts` |
+| Compute | `ecs-cpu-high`, `ecs-memory-high` |
+| Database | `rds-cpu-high`, `rds-connections-high` (`rds_connections_alarm_threshold`, default 60), `rds-free-storage-low` |
+| AI | `ai-provider-errors` (`outcome=error`), `ai-circuit-open` (`outcome=circuit_open`) |
+| Cache | `redis-cache-errors` (`chatbot.cache.errors.count`), `redis-cpu-high` (both ElastiCache only) |
+| Queue / logs | `usage-dlq-not-empty`, `backend-errors` (ERROR log filter) |
+
+Dashboard `ai-chatbot-<env>-overview` (`dashboard.tf`, `terraform output -raw cloudwatch_dashboard_url`): ALB traffic/errors/latency, ECS CPU/memory + task counts + `BackendErrors`, business counters and AI outcomes, AI latency / cache / tokens, RDS CPU/connections/storage, SQS (and Redis when enabled), recent ERROR log lines.
+
+### 17.3 Verification
+
+| Check | Result |
+|-------|--------|
+| `mvn -B test` | **122 tests, 0 failures, 0 errors** - `ChatbotMetricsTest` 6, `RequestLoggingFilterTest` 5, `MonitoringPropertiesTest` 4, `ObservabilityIntegrationTest` 3 (actuator access matrix + Prometheus scrape of chat metrics + `X-Request-Id` echoed/generated and present on 401) plus metric assertions added to `MessageServiceTest` 14, `ChatListCacheTest` 10, `SendRateLimiterTest` 7, `ResilientAiClientTest` 8 and the existing controller/repository/flow tests |
+| `infra/terraform/validate.sh` in `hashicorp/terraform:1.9.8` | `fmt -check` clean; init from the lock file (aws 6.75.0, random 3.9.1); `validate` -> `Success! The configuration is valid.` |
+| Not verified | Live AWS: `PutMetricData` from Fargate, SNS alarm emails, rendered dashboard widgets, log metric filter; no tracing or Prometheus server |
+
+**Test gotcha:** Spring Boot's test support disables non-simple metric exports for `@SpringBootTest` by default (`management.defaults.metrics.export.enabled=false`), so `/actuator/prometheus` returned 404 until `ObservabilityIntegrationTest` was annotated `@AutoConfigureObservability`.
+
+**Interview notes:** [`docs/interview-notes/phase-13-monitoring-logging.md`](docs/interview-notes/phase-13-monitoring-logging.md) (three pillars, Micrometer registries and naming, metric design, log correlation and injection, alarm design, Q&A).
+
+## 18. Environment variables reference
 
 | Variable | Default | Used from |
 |----------|---------|-----------|
@@ -1238,12 +1297,15 @@ As built: rolling ECS deployment (100-200%), ALB health checks `/actuator/health
 | `IDEMPOTENCY_RETENTION` / `IDEMPOTENCY_CLEANUP_CRON` | `24h` / `0 0 3 * * *` | Phase 6 |
 | `USAGE_ANALYTICS_SQS_ENABLED` | `false` | Phase 6 |
 | `USAGE_ANALYTICS_QUEUE_URL` / `AWS_REGION` | *(empty)* / `us-east-1` | Phase 6 |
+| `CLOUDWATCH_METRICS_ENABLED` | `false` (the Terraform task definition sets `true` in AWS) | Phase 13 |
+| `CLOUDWATCH_METRICS_NAMESPACE` | `AiChatbot/local` (Terraform: `AiChatbot/<prefix>`) | Phase 13 |
+| `CLOUDWATCH_METRICS_STEP` | `1m` (clamped to >= 1 minute) | Phase 13 |
 | `BACKEND_PORT` / `FRONTEND_PORT` | `8080` / `3000` | Phase 9 (host ports of the Compose app containers) |
 | `FRONTEND_API_BASE_URL` | `/` | Phase 9 (build arg for `frontend/Dockerfile`; `/` = same-origin through nginx) |
 
 **Secret rules:** never commit `.env`, never put `OPENAI_API_KEY` in React code, Docker images, `application.yml` or GitHub logs. On AWS the values come from Terraform variables (non-secret settings), AWS Secrets Manager (OpenAI key, JWT secret, RDS-managed DB password) and the ECS task definition; the real OpenAI key is set with the AWS CLI after apply and never stored in Terraform state. GitHub Actions holds no AWS credentials - only the role ARN (`AWS_ROLE_ARN`, a secret by hygiene) and non-secret repository variables; the CD job obtains temporary credentials with OIDC. To generate `JWT_SECRET` locally: `[Convert]::ToBase64String((1..48 | ForEach-Object { Get-Random -Max 256 }))`.
 
-## 18. Phase plan
+## 19. Phase plan
 
 See [PROGRESS.md](PROGRESS.md) for the checklist. Phases:
 

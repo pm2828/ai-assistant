@@ -136,7 +136,7 @@ transactions, ownership), **Repository** (data access), **Client** (provider con
 | Events | SQS usage queue + DLQ (redrive after 5 receives, 4-day retention, SSE-SQS) | Managed |
 | Secrets | Secrets Manager: OpenAI key, JWT secret (generated), RDS password (RDS-managed) | Managed, no secrets in state for the OpenAI key |
 | Network | VPC `10.20.0.0/16`, 2 AZs, public / private-app / isolated-db subnets, 1 NAT (`single_nat_gateway`) | 2 NAT when `single_nat_gateway = false` |
-| Observability | CloudWatch log groups (14-day retention), 5 alarms -> SNS email, monthly budget alarm | Phase 13 adds dashboards and SLOs |
+| Observability | CloudWatch log groups (14-day retention), `chatbot.*` custom metrics, dashboard, 14 alarms -> SNS email, monthly budget alarm (Phase 13) | SLOs and distributed tracing remain roadmap |
 | CI/CD | GitHub Actions CI; CD via OIDC role -> ECR push `:<sha>` + `:latest`, ECS force deployment, S3 sync, CloudFront invalidation | Workflow run on `main` |
 
 Deployment constraint that shapes scaling: the backend is **stateless** - any task can serve any
@@ -278,7 +278,7 @@ UI.
 ### 7.4 Reading the table
 
 - **1k MAU** is comfortably served by a single 0.5 vCPU task: the task is idle > 99% of the time and
-  the whole demo stack costs roughly $95-105/month in AWS infrastructure (Phase 10 estimate).
+  the whole demo stack costs roughly $100-111/month in AWS infrastructure (Phase 10 estimate + Phase 13 observability).
 - **10k MAU** needs 2-4 tasks (Auto Scaling max 4 already covers it), a bigger database
   (`db.t4g.small`/`medium`, Multi-AZ for production) and Redis `cache.t4g.small`; ~$250-350/month
   infrastructure plus AI usage. The code does not need to change - only sizing and operational
@@ -510,7 +510,7 @@ async workers; (4) storage lifecycle (archive cold chats, expire idempotency row
 | Cleanup job | `@Scheduled` on every replica, single DELETE | Batched + ShedLock / one-off task | Gap |
 | Graceful shutdown | Not configured (`immediate`) | `server.shutdown=graceful` + lifecycle timeout + deregistration order | Gap |
 | Analytics | Async executor (1-2 threads) -> log or SQS, best-effort | Batch publisher or outbox-driven, SQS -> Firehose -> S3/Athena | Partial |
-| Observability | Health, logs, 5 alarms, budget | Metrics/SLO dashboards, traces, request ids | Phase 13 |
+| Observability | Health, `chatbot.*` metrics, dashboard, 14 alarms, request ids (`X-Request-Id`), budget (Phase 13) | SLOs, distributed tracing (OpenTelemetry/ADOT) | Partial |
 | Edge protection | CloudFront + OAC + ALB origin-verify | + WAF managed rules and rate rules | Partial |
 | DR | Single region, RDS PITR, S3 versioning | Warm standby region, RDS cross-region replica, Route 53 failover | Gap |
 

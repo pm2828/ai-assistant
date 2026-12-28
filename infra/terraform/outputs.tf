@@ -86,3 +86,30 @@ output "github_actions_role_arn" {
   description = "IAM role ARN the CD workflow assumes via OIDC (store as the AWS_ROLE_ARN GitHub secret). Empty when enable_github_oidc = false."
   value       = var.enable_github_oidc ? aws_iam_role.github_actions_deploy[0].arn : ""
 }
+
+# ---- Phase 13: monitoring ----
+
+output "cloudwatch_dashboard_name" {
+  description = "CloudWatch dashboard with ALB, ECS, RDS, Redis, SQS, custom chatbot metrics and ERROR logs."
+  value       = aws_cloudwatch_dashboard.main.dashboard_name
+}
+
+output "cloudwatch_dashboard_url" {
+  description = "Console URL of the CloudWatch overview dashboard."
+  value       = "https://${var.aws_region}.console.aws.amazon.com/cloudwatch/home?region=${var.aws_region}#dashboards:name=${aws_cloudwatch_dashboard.main.dashboard_name}"
+}
+
+output "alarms_sns_topic_arn" {
+  description = "SNS topic that delivers every CloudWatch alarm to alert_email."
+  value       = aws_sns_topic.alarms.arn
+}
+
+output "metrics_namespace" {
+  description = "Custom CloudWatch namespace for application metrics, the BackendErrors log metric and their alarms."
+  value       = local.metrics_namespace
+}
+
+output "backend_log_group_name" {
+  description = "CloudWatch Logs group of the backend tasks (for Logs Insights queries)."
+  value       = aws_cloudwatch_log_group.backend.name
+}

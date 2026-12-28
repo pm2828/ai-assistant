@@ -67,16 +67,16 @@ subnets that have no route to the internet.
 | Secrets | `secrets.tf` | 2 Secrets Manager secrets + versions, `random_password` JWT secret, random ALB origin-verify header | OpenAI key starts as `REPLACE_ME`; JWT secret generated 64 chars |
 | Queue | `sqs.tf` | `usage` + `usage-dlq` queues | SSE-SQS, redrive after 5 receives, 4-day retention |
 | Registry | `ecr.tf` | ECR repository + lifecycle policy | Scan on push, keep last 10 images, AES256, `force_delete` for easy cleanup |
-| IAM | `iam.tf` | ECS execution role (+ managed policy + secrets inline), ECS task role (+ SQS inline) | Execution role reads exactly 3 secrets; task role can only `sqs:SendMessage` |
+| IAM | `iam.tf` | ECS execution role (+ managed policy + secrets inline), ECS task role (+ SQS + CloudWatch PutMetricData inline) | Execution role reads exactly 3 secrets; task role can only `sqs:SendMessage` on the usage queue and `cloudwatch:PutMetricData` for the `AiChatbot/<prefix>` namespace (Phase 13) |
 | CI/CD access | `cicd.tf` | GitHub OIDC provider, IAM role `ai-chatbot-<env>-github-deploy` + inline policy | Phase 11; toggled by `enable_github_oidc`, trust pinned to `repo:<repo>:ref:refs/heads/main` |
 | Storage | `storage.tf` | Frontend S3 bucket (private, versioned, SSE-S3, OAC policy) + ALB log bucket (90-day expiry) | Public access blocked everywhere, ACLs disabled |
 | CDN | `cloudfront.tf` | OAC, SPA rewrite function, CloudFront distribution, optional Route 53 A records | Two origins / two behaviors (S3 default, ALB for `/api/*`) |
 | Load balancer | `alb.tf` | ALB, target group, HTTP/HTTPS listeners, listener rule | Default action fixed 403; only `X-Origin-Verify` header requests are forwarded |
 | Compute | `ecs.tf` | ECS cluster (Container Insights), backend task definition, service, 2 Auto Scaling policies | Fargate 512 CPU / 1024 MiB, rolling deploys 100-200%, circuit breaker rollback |
 | Schema bootstrap | `db_init.tf` | One-off ECS task definition (`mysql:8.4` image) | Applies `backend/src/main/resources/db/schema.sql` to RDS |
-| Observability | `monitoring.tf` | 2 CloudWatch log groups, SNS topic + email subscription, 5 alarms | ALB 5xx (ELB + target), unhealthy hosts, RDS CPU, RDS free storage |
+| Observability | `monitoring.tf`, `dashboard.tf` | 2 CloudWatch log groups, SNS topic + email subscription, ERROR log metric filter, 14 alarms (12 without ElastiCache), CloudWatch dashboard `<prefix>-overview` | 5 baseline alarms (ALB 5xx x2, unhealthy hosts, RDS CPU, RDS free storage) + 9 Phase 13 alarms (backend ERROR lines, ECS CPU/memory, RDS connections, AI errors, AI circuit open, usage DLQ, Redis cache errors + Redis CPU when enabled); see section 8 and [`docs/monitoring/README.md`](../monitoring/README.md) |
 | Cost control | `budget.tf` | `aws_budgets_budget` | Monthly USD budget, alerts at 50/80/100% actual + 100% forecasted |
-| Outputs | `outputs.tf` | URLs, bucket/distribution/repo/cluster names, `db_bootstrap_command`, `github_actions_role_arn`, ... | Used by the runbook and Phase 11 CI/CD |
+| Outputs | `outputs.tf` | URLs, bucket/distribution/repo/cluster names, `db_bootstrap_command`, `github_actions_role_arn`, `cloudwatch_dashboard_url`, `alarms_sns_topic_arn`, `metrics_namespace`, `backend_log_group_name`, ... | Used by the runbook, Phase 11 CI/CD and the Phase 13 incident playbook |
 
 ## 3. Network design
 
@@ -241,8 +241,9 @@ health indicator is turned off.
 `USAGE_ANALYTICS_SQS_ENABLED=true` and `USAGE_ANALYTICS_QUEUE_URL` point the
 Phase 6 `SqsUsageEventPublisher` at the `usage` queue. The task role is allowed
 `sqs:SendMessage` on that queue only (AWS SDK default credential chain picks up
-the task role). Failures to consume by a future worker go to `usage-dlq` after
-5 receives.
+the task role). Since Phase 13 the same role can also `cloudwatch:PutMetricData`
+for the `AiChatbot/<prefix>` namespace only (section 8). Failures to consume by
+a future worker go to `usage-dlq` after 5 receives.
 
 ## 6. Compute (ECS Fargate) and delivery
 
@@ -258,7 +259,9 @@ the task role). Failures to consume by a future worker go to `usage-dlq` after
     `REDIS_HOST/PORT/...`, `MANAGEMENT_HEALTH_REDIS_ENABLED`, OpenAI model and
     timeouts, `JWT_EXPIRATION`, `CORS_ALLOWED_ORIGINS`,
     `USAGE_ANALYTICS_*`, `AWS_REGION`, `LOG_LEVEL_APP=INFO`,
-    `IDEMPOTENCY_RETENTION`.
+    `IDEMPOTENCY_RETENTION`, `CLOUDWATCH_METRICS_ENABLED=true`,
+    `CLOUDWATCH_METRICS_NAMESPACE=AiChatbot/<prefix>`,
+    `CLOUDWATCH_METRICS_STEP=1m`.
   - injected secrets: `DB_PASSWORD` (RDS secret, JSON key `password`),
     `OPENAI_API_KEY`, `JWT_SECRET`.
 - Logs: `awslogs` driver to `/aws/ecs/<prefix>/backend` (14-day retention).
@@ -309,7 +312,7 @@ the task role). Failures to consume by a future worker go to `usage-dlq` after
 | Item | Implementation |
 |------|----------------|
 | ECS execution role | `AmazonECSTaskExecutionRolePolicy` (ECR pull, CloudWatch Logs) + inline `secretsmanager:GetSecretValue` on exactly the OpenAI secret, JWT secret and RDS-managed secret |
-| ECS task role | Only `sqs:SendMessage` on the usage queue; the running app has no DB or secret permissions |
+| ECS task role | `sqs:SendMessage` on the usage queue and `cloudwatch:PutMetricData` conditioned on `cloudwatch:namespace = AiChatbot/<prefix>` (Phase 13); the running app has no DB or secret permissions |
 | GitHub Actions deploy | `cicd.tf` (Phase 11): OIDC federation only (no static keys), trust pinned to `repo:<repo>:ref:refs/heads/main`; ECR push on the backend repo, `ecs:UpdateService` on the backend service ARN, S3 object RW/delete on the frontend bucket, CloudFront invalidation on this distribution |
 | OpenAI key | Secrets Manager secret, injected by the ECS agent; placeholder `REPLACE_ME` until the operator puts the real key; `ignore_changes` stops Terraform from overwriting it |
 | JWT secret | Generated 64-char random secret stored in Secrets Manager (not in image or task env) |
@@ -335,24 +338,79 @@ Local state is git-ignored; use the S3 backend example for team use.
 
 ## 8. Observability
 
-- CloudWatch Logs: `/aws/ecs/<prefix>/backend`, `/aws/ecs/<prefix>/db-init`;
-  RDS error and slow query logs exported to CloudWatch Logs.
-- Container Insights enabled on the ECS cluster (cluster/service metrics).
-- ALB access logs to the private logs bucket under `alb/`, expired after 90
-  days.
+**Logs and correlation (Phase 13).** `/aws/ecs/<prefix>/backend` and
+`/aws/ecs/<prefix>/db-init` (14-day retention), RDS error + slowquery exports,
+Container Insights on the ECS cluster, ALB access logs to the private logs
+bucket under `alb/` (90 days). Every request passes through
+`RequestLoggingFilter` (`Ordered.HIGHEST_PRECEDENCE`): it accepts a safe
+`X-Request-Id` (`[A-Za-z0-9._-]{8,64}`) or generates a UUID, echoes it on the
+response, puts it into the SLF4J MDC, and the Logback pattern
+`%5p [%X{requestId:-}]` stamps every line of that request. Each request logs
+`METHOD PATH -> status in N ms` (health probes at DEBUG); headers, query
+strings and bodies are never logged. In AWS `LOG_LEVEL_APP=INFO`.
 
-| Alarm | Metric | Trigger |
+**Application metrics (Phase 13).** `observability/ChatbotMetrics` registers
+Micrometer meters on the composite registry, all under `chatbot.*`:
+
+- counters: `chatbot.messages.sent`, `chatbot.tokens.prompt`,
+  `chatbot.tokens.completion`, `chatbot.messages.replayed`,
+  `chatbot.idempotency.conflicts`, `chatbot.send.rate_limited`,
+  `chatbot.cache.hits/misses/errors`, `chatbot.rate_limiter.fail_open`,
+  `chatbot.ai.calls` tagged `outcome` (`success`, `error`, `circuit_open`,
+  `bulkhead_full`, `rate_limited`);
+- timer: `chatbot.ai.latency` (successful provider calls).
+
+They are exposed at `/actuator/metrics` and `/actuator/prometheus` (both
+`ROLE_ADMIN` only; `/actuator/health` and `/actuator/info` are public) and,
+with `CLOUDWATCH_METRICS_ENABLED=true` (set in the task definition),
+exported by the `CloudWatchMeterRegistry` from `config/CloudWatchMetricsConfig`
+to the custom namespace `AiChatbot/<prefix>`. A `MeterFilter` allows only
+`chatbot.*` meters, so JVM/Tomcat/Hikari meters never leave the JVM; the
+export step is clamped to >= 1 minute. Naming: counter `chatbot.x` ->
+`chatbot.x.count`, timer `chatbot.y` -> `chatbot.y.count/.sum/.avg/.max`
+(milliseconds). Full catalog: [`docs/monitoring/README.md`](../monitoring/README.md).
+
+**Error metric.** Log metric filter `<prefix>-backend-errors` (pattern `ERROR`)
+on the backend log group increments `BackendErrors` in the same
+`AiChatbot/<prefix>` namespace; the `ERROR` lines are the unexpected
+exceptions logged by `GlobalExceptionHandler.handleUnexpected` and the
+filter's logs.
+
+| Alarm (`<prefix>-...`) | Metric / dimension | Trigger |
 |-------|--------|---------|
-| `*-alb-elb-5xx` | `AWS/ApplicationELB HTTPCode_ELB_5XX_Count` (per ALB) | > 5 in 1 min for 5 min (no healthy target, listener problem) |
-| `*-alb-target-5xx` | `AWS/ApplicationELB HTTPCode_Target_5XX_Count` (per ALB) | > 10 in 1 min for 5 min (AI 5xx, DB outage) |
-| `*-unhealthy-hosts` | `AWS/ApplicationELB UnHealthyHostCount` (ALB + target group) | >= 1 for 2 min (readiness failing) |
-| `*-rds-cpu-high` | `AWS/RDS CPUUtilization` | > 80% average for 10 min |
-| `*-rds-free-storage-low` | `AWS/RDS FreeStorageSpace` | < 2 GiB |
+| `alb-elb-5xx` | `AWS/ApplicationELB HTTPCode_ELB_5XX_Count` (per ALB) | > 5 in 1 min for 5 min (no healthy target, listener problem) |
+| `alb-target-5xx` | `AWS/ApplicationELB HTTPCode_Target_5XX_Count` (per ALB) | > 10 in 1 min for 5 min (AI 5xx, DB outage) |
+| `unhealthy-hosts` | `AWS/ApplicationELB UnHealthyHostCount` (ALB + target group) | >= 1 for 2 min (readiness failing) |
+| `backend-errors` | custom `BackendErrors` (ERROR log filter) | Sum >= 1 in 5 min |
+| `ecs-cpu-high` | `AWS/ECS CPUUtilization` (cluster, service) | > 85% avg for 10 min |
+| `ecs-memory-high` | `AWS/ECS MemoryUtilization` (cluster, service) | > 85% avg for 10 min |
+| `rds-cpu-high` | `AWS/RDS CPUUtilization` | > 80% avg for 10 min |
+| `rds-connections-high` | `AWS/RDS DatabaseConnections` | > `rds_connections_alarm_threshold` (default 60) avg for 10 min |
+| `rds-free-storage-low` | `AWS/RDS FreeStorageSpace` | < 2 GiB |
+| `ai-provider-errors` | custom `chatbot.ai.calls.count`, `outcome=error` | Sum > 5 in 5 min for 10 min |
+| `ai-circuit-open` | custom `chatbot.ai.calls.count`, `outcome=circuit_open` | Sum >= 1 in 1 min for 3 min |
+| `redis-cache-errors` (ElastiCache only) | custom `chatbot.cache.errors.count` | Sum > 5 in 5 min |
+| `redis-cpu-high` (ElastiCache only) | `AWS/ElastiCache CPUUtilization` (replication group) | > 80% avg for 10 min |
+| `usage-dlq-not-empty` | `AWS/SQS ApproximateNumberOfMessagesVisible` (`usage-dlq`) | Max >= 1 in 5 min |
 
-All alarms publish to the SNS topic `ai-chatbot-<env>-alarms`; an email
-subscription is created for `alert_email`. **Confirm the subscription** from
-the inbox before relying on it. `treat_missing_data = notBreaching` avoids
-false alarms before metrics exist.
+That is 14 alarms with ElastiCache and 12 with `enable_elasticache=false` (the
+two Redis alarms are not created). All alarms publish to the SNS topic
+`ai-chatbot-<env>-alarms`; an email subscription is created for `alert_email`.
+**Confirm the subscription** from the inbox before relying on it.
+`treat_missing_data = notBreaching` avoids false alarms before metrics exist.
+
+**Dashboard.** `dashboard.tf` creates `ai-chatbot-<env>-overview`
+(`terraform output -raw cloudwatch_dashboard_url`): row 0 ALB requests / 4xx /
+5xx and target response time avg + p95; row 1 ECS CPU/memory with the
+scaling targets, Running/Desired/Pending tasks, `BackendErrors`; row 2
+messages / replays / 429s / 409s and AI calls by outcome; row 3 AI latency
+avg/max, cache hits/misses/errors + fail-open, token usage; row 4 RDS
+CPU/connections and free storage/memory; row 5 SQS usage + DLQ (Redis
+CPU/connections when enabled); row 6 recent ERROR lines via Logs Insights.
+
+**Runbooks.** [`docs/operations/incident-playbook.md`](../operations/incident-playbook.md)
+maps every alarm to diagnose / mitigate / verify / prevent steps plus a Logs
+Insights query library.
 
 ## 9. Cost estimate (us-east-1 list prices, demo defaults)
 
@@ -368,12 +426,12 @@ pricing calculator. OpenAI API usage is billed separately by OpenAI.
 | ElastiCache Redis | cache.t4g.micro, single node (optional) | ~$12 |
 | S3 + CloudFront | small static site, PriceClass_100 | ~$1-2 |
 | ECR | ~0.2 GB stored | < $0.10 |
-| CloudWatch | logs (~14-day retention), 5 alarms, 2 log groups | ~$2 |
+| CloudWatch | logs (~14-day retention), 2 log groups, 14 alarms (first 10 free), 1 dashboard ($3), ~15 custom metrics (first 10 free at $0.30 each), PutMetricData requests | ~$6-8 |
 | Secrets Manager | 3 secrets | ~$1.20 |
 | SQS, SNS email, Budgets | free tier / negligible | ~$0 |
 | Route 53 (optional) | hosted zone + queries | ~$0.50 |
-| **Total (demo defaults)** | | **~$95-105 / month** |
-| **Without ElastiCache** | `enable_elasticache=false` | **~$83-93 / month** |
+| **Total (demo defaults)** | | **~$100-111 / month** |
+| **Without ElastiCache** | `enable_elasticache=false` | **~$88-99 / month** |
 
 Production profile (`desired_count=2`, Multi-AZ RDS, 2 NAT gateways,
 `db.r6g.large` or larger, ElastiCache multi-AZ, custom domain) is roughly
@@ -395,7 +453,7 @@ Copy-Item terraform.tfvars.example terraform.tfvars
 # Edit terraform.tfvars: set alert_email (required), check region/names/costs.
 terraform init
 terraform validate
-terraform plan  -var-file=terraform.tfvars   # review: ~70 resources, first apply 15-25 min
+terraform plan  -var-file=terraform.tfvars   # review: ~85 resources, first apply 15-25 min
 terraform apply -var-file=terraform.tfvars
 Set-Location ..\..
 ```
@@ -483,6 +541,18 @@ events (`aws sqs get-queue-attributes --queue-url <url> --attribute-names
 ApproximateNumberOfMessages`). Also check the ALB DNS name directly returns
 `403 Forbidden` (origin protection).
 
+Phase 13 smoke checks: open the dashboard (`terraform -chdir=infra/terraform
+output -raw cloudwatch_dashboard_url`) and confirm the `chatbot.*` widgets
+move after a send; list alarms (`aws cloudwatch describe-alarms --state-value
+ALARM --query "MetricAlarms[?starts_with(AlarmName,'ai-chatbot')].[AlarmName,StateValue]"`);
+check a request log line and the response header:
+`curl.exe -i "$AppUrl/api/health"` returns an `X-Request-Id` header and
+`aws logs tail /aws/ecs/ai-chatbot-dev/backend --since 5m` shows
+`... [<same-id>] /api/health -> 200 in N ms`. Note that CloudFront only routes
+`/api/*` to the ALB; `/actuator/*` is not exposed through the public edge, so
+the admin scrape (`/actuator/prometheus`, `/actuator/metrics`) is a task-local
+call (or the local check in [`docs/monitoring/README.md`](../monitoring/README.md)).
+
 ### 10.7 Troubleshooting
 
 | Symptom | Likely cause | Fix |
@@ -496,6 +566,9 @@ ApproximateNumberOfMessages`). Also check the ALB DNS name directly returns
 | API `504` from CloudFront/ALB | Backend longer than 60 s (OpenAI retries) | Check backend logs/OpenAI status; timeouts in section 4.6 |
 | `terraform apply` fails on ECS service | Usually missing ALB listener rule dependency or IAM | Re-run `terraform apply`; provider retries idempotently |
 | `db-init` task fails with access denied | DB security group or RDS secret not yet propagated | Re-run the task after RDS is `available` |
+| Alarm email never arrives | SNS email subscription not confirmed, or alarm is in `INSUFFICIENT_DATA` | Confirm the subscription from `alert_email`; check `aws cloudwatch describe-alarms` state |
+| No `chatbot.*` metrics in CloudWatch | `CLOUDWATCH_METRICS_ENABLED` not `true`, task role missing `PutMetricData`, or no traffic yet | Check the task definition env, the `publish-app-metrics` policy, and the dashboard after a send; `notBreaching` hides missing data |
+| AI/DB/Redis/cache alarms during an incident | See the matching runbook RB1-RB11 | Follow [`docs/operations/incident-playbook.md`](../operations/incident-playbook.md) |
 
 ## 11. Cleanup & budget alerts
 
@@ -616,3 +689,24 @@ zone outside Terraform), delete it by hand.
   OIDC provider + least-privilege deploy role) that automate steps 10.4-10.5
   with OIDC instead of static AWS keys - see
   [`docs/cicd/README.md`](../cicd/README.md).
+
+## 14. Phase 13 additions (monitoring & logging)
+
+- `monitoring.tf`: ERROR log metric filter (`BackendErrors`), 9 new alarms on
+  top of the 5 baseline alarms (14 total with ElastiCache), all to the same
+  SNS topic; `dashboard.tf`: CloudWatch dashboard `<prefix>-overview`;
+  `variables.tf`: `rds_connections_alarm_threshold`; `locals.tf`: task env
+  `CLOUDWATCH_METRICS_ENABLED=true`, `CLOUDWATCH_METRICS_NAMESPACE=AiChatbot/<prefix>`,
+  `CLOUDWATCH_METRICS_STEP=1m`; `iam.tf`: task role `cloudwatch:PutMetricData`
+  scoped to that namespace; `outputs.tf`: `cloudwatch_dashboard_name`,
+  `cloudwatch_dashboard_url`, `alarms_sns_topic_arn`, `metrics_namespace`,
+  `backend_log_group_name`.
+- Backend: `observability/ChatbotMetrics` + `RequestLoggingFilter`,
+  `config/MonitoringProperties` + `CloudWatchMetricsConfig`, actuator exposure
+  (`metrics`, `prometheus`, `loggers`) restricted to `ROLE_ADMIN`.
+- Validated locally: `terraform fmt -check` + `terraform init -backend=false`
+  + `terraform validate` in `hashicorp/terraform:1.9.8` -> `Success! The
+  configuration is valid.`; backend `mvn -B test` -> 122 tests, 0 failures.
+  **Still not verified live** (no AWS account): `PutMetricData` from Fargate,
+  SNS email delivery, the rendered dashboard body and the log metric filter.
+  Use the section 10.6 smoke checks after a sandbox deploy.
