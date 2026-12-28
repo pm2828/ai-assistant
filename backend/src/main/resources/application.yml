@@ -14,6 +14,23 @@ spring:
     url: ${DB_URL:jdbc:mysql://localhost:3306/ai_chatbot?createDatabaseIfNotExist=true&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC}
     username: ${DB_USERNAME:chatbot}
     password: ${DB_PASSWORD:chatbot}
+    hikari:
+      # Fail fast instead of hanging requests when MySQL is down so the API can
+      # answer 503 quickly (Phase 6 graceful degradation).
+      # NOTE: Hikari binds these two as plain milliseconds, not Duration strings.
+      connection-timeout: ${DB_CONNECTION_TIMEOUT:3000}
+      validation-timeout: ${DB_VALIDATION_TIMEOUT:2000}
+      maximum-pool-size: ${DB_POOL_MAX_SIZE:10}
+      minimum-idle: ${DB_POOL_MIN_IDLE:2}
+
+  data:
+    redis:
+      # Chat-list cache + per-user send rate limiter (Phase 6). Both degrade
+      # gracefully to MySQL when Redis is unreachable.
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      timeout: ${REDIS_TIMEOUT:2s}
+      connect-timeout: ${REDIS_CONNECT_TIMEOUT:2s}
 
   jpa:
     hibernate:
@@ -55,6 +72,32 @@ app:
     expiration: ${JWT_EXPIRATION:15m}
   cors:
     allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:5173}
+  # Resilience4j settings for outbound OpenAI calls (Phase 6).
+  resilience:
+    circuit-breaker:
+      sliding-window-size: ${AI_CB_SLIDING_WINDOW_SIZE:40}
+      minimum-number-of-calls: ${AI_CB_MINIMUM_CALLS:20}
+      failure-rate-threshold: ${AI_CB_FAILURE_RATE_THRESHOLD:50}
+      wait-duration-in-open-state: ${AI_CB_WAIT_DURATION:15s}
+      permitted-number-of-calls-in-half-open-state: ${AI_CB_HALF_OPEN_CALLS:3}
+    rate-limiter:
+      limit-for-period: ${AI_RATE_LIMIT_PER_SECOND:10}
+      limit-refresh-period: ${AI_RATE_LIMIT_REFRESH_PERIOD:1s}
+    bulkhead:
+      max-concurrent-calls: ${AI_BULKHEAD_MAX_CONCURRENT:5}
+      max-wait-duration: ${AI_BULKHEAD_MAX_WAIT:0ms}
+  # Per-user message-send limit enforced with a Redis counter (fail-open if Redis is down).
+  rate-limit:
+    send-per-minute: ${SEND_RATE_LIMIT_PER_MINUTE:30}
+  cache:
+    chat-list-ttl: ${CHAT_LIST_CACHE_TTL:60s}
+  analytics:
+    sqs-enabled: ${USAGE_ANALYTICS_SQS_ENABLED:false}
+    sqs-queue-url: ${USAGE_ANALYTICS_QUEUE_URL:}
+    aws-region: ${AWS_REGION:us-east-1}
+  idempotency:
+    retention: ${IDEMPOTENCY_RETENTION:24h}
+    cleanup-cron: "${IDEMPOTENCY_CLEANUP_CRON:0 0 3 * * *}"
 
 logging:
   level:

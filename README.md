@@ -24,12 +24,13 @@ flowchart LR
     GH --> S3
 ```
 
-Local development (from Phase 9, and Phase 1 for MySQL):
+Local development (from Phase 9; MySQL from Phase 1, Redis from Phase 6):
 
 ```mermaid
 flowchart LR
     DEV[Vite dev server :5173] -->|REST /api/**| BE[Spring Boot :8080]
     BE --> DB[(MySQL :3306<br/>Docker container)]
+    BE --> REDIS[(Redis :6379<br/>Docker container)]
     BE -->|HTTPS| OAI[OpenAI Responses API]
 ```
 
@@ -38,10 +39,10 @@ flowchart LR
 | Area | Technology |
 |------|------------|
 | Backend | Java 17, Spring Boot 3.5.x, Spring Web, Spring Data JPA, Hibernate, Spring Security, Bean Validation, Actuator, Maven |
-| Database | MySQL 8.4 (Docker locally, RDS on AWS), Redis (caching, later phase) |
+| Database | MySQL 8.4 (Docker locally, RDS on AWS), Redis 7 (chat-list cache + per-user rate limit, Docker locally / ElastiCache on AWS) |
 | AI | OpenAI Responses API, configurable model via `OPENAI_MODEL`, token usage tracking |
 | Frontend | React.js, JavaScript, Vite, Axios / Fetch |
-| Reliability | Resilience4j (retry, circuit breaker, rate limiter, bulkhead), timeouts |
+| Reliability | Resilience4j (retry with backoff, circuit breaker, rate limiter, bulkhead), timeouts, idempotency keys, async usage analytics (SQS + DLQ) |
 | Testing | JUnit 5, Mockito, MockMvc, Postman |
 | DevOps | Git, GitHub Actions, Docker, Docker Compose, SonarQube |
 | AWS | S3, CloudFront, ACM, Route 53, ECR, ECS Fargate, ALB, Auto Scaling, RDS MySQL, Secrets Manager, CloudWatch, VPC, IAM |
@@ -53,7 +54,7 @@ flowchart LR
 ai-assitant/
 ├── .env.example                # template for local secrets/env vars (copy to .env)
 ├── .gitignore
-├── docker-compose.yml          # local infra: MySQL (backend/frontend added in Phase 9)
+├── docker-compose.yml          # local infra: MySQL + Redis (backend/frontend added in Phase 9)
 ├── README.md
 ├── PROGRESS.md                 # phase-by-phase checklist
 ├── docs/
@@ -65,14 +66,15 @@ ai-assitant/
 │       ├── java/com/example/aichatbot/
 │       │   ├── AiChatbotApplication.java
 │       │   ├── controller/     # REST controllers (ChatController, AuthController, HealthController)
-│       │   ├── service/        # business logic + @Transactional (ChatService, AuthService)
+│       │   ├── service/        # business logic + @Transactional (ChatService, MessageService, AuthService, ChatListCache, SendRateLimiter)
 │       │   ├── repository/     # Spring Data JPA interfaces
-│       │   ├── entity/         # JPA entities (User, Chat, Message)
+│       │   ├── entity/         # JPA entities (User, Chat, Message, IdempotencyKey)
 │       │   ├── dto/            # request/response records
-│       │   ├── config/         # OpenAIConfig, CORS, HTTP client beans
+│       │   ├── config/         # OpenAIConfig, ResilienceConfig, CORS, async executor, @ConfigurationProperties
 │       │   ├── security/       # SecurityConfig, JwtService, JwtAuthenticationFilter
 │       │   ├── exception/      # custom exceptions + GlobalExceptionHandler
-│       │   ├── client/         # OpenAIClient (external AI API)
+│       │   ├── client/         # AiClient, OpenAIClient (HTTP), ResilientAiClient (Resilience4j guards)
+│       │   ├── analytics/      # usage events: LogUsageEventPublisher / SqsUsageEventPublisher
 │       │   └── mapper/         # entity <-> DTO mapping
 │       └── resources/
 │           ├── application.yml
@@ -102,7 +104,7 @@ Request flow: `Controller -> Service -> Repository -> Entity/DB`, with `Client` 
 | JDK | 17 (Temurin recommended) | Compile/run backend |
 | Maven | 3.9+ | Build backend (or use Maven Wrapper) |
 | Node.js | 20 LTS or 22 LTS | React frontend (needed from Phase 8) |
-| Docker Desktop | latest | Local MySQL, later backend/frontend containers |
+| Docker Desktop | latest | Local MySQL + Redis, later backend/frontend containers |
 | Git | latest | Version control |
 | IDE | IntelliJ IDEA / VS Code | Development |
 | Postman | latest | API testing |
@@ -144,10 +146,10 @@ Copy-Item .env.example .env
 
 Edit `.env` and fill in `OPENAI_API_KEY` (needed from Phase 5). Keep defaults for now.
 
-### Step 2 - Start MySQL with Docker Compose
+### Step 2 - Start MySQL and Redis with Docker Compose
 
 ```powershell
-docker compose up -d mysql
+docker compose up -d mysql redis
 docker compose ps            # STATUS should become "healthy" after ~20-30s
 docker compose logs -f mysql # Ctrl+C to stop following logs
 ```
@@ -160,6 +162,16 @@ MySQL connection (local only):
 | Database | `ai_chatbot` |
 | App user / password | `chatbot` / `chatbot` |
 | Root password | `root` |
+
+Redis (from Phase 6 - chat-list cache and per-user send rate limit):
+
+| Setting | Value |
+|---------|-------|
+| Host / Port | `localhost:6379` |
+| Auth | none locally (`redis:7-alpine`, AOF persistence) |
+
+> Redis is not required for basic chat CRUD: if it is not running the backend logs warnings and
+> falls back to MySQL for the chat list and allows sends (fail-open) - see Section 10.
 
 > **Schema initialisation (Phase 2):** `backend/src/main/resources/db/schema.sql` is mounted
 > into `/docker-entrypoint-initdb.d/` and runs automatically the **first time** the
@@ -249,13 +261,14 @@ Spring only checks that the entities match the tables at startup (fails fast on 
 | `users` | Registered accounts | `id` PK; unique `username`, `email`; `password_hash`; `role` (`USER`/`ADMIN`); timestamps |
 | `chats` | Conversations | `id` PK; `user_id` FK -> `users.id` (`ON DELETE CASCADE`); index `(user_id, updated_at)` |
 | `messages` | Chat messages | `id` PK; `chat_id` FK -> `chats.id` (`ON DELETE CASCADE`); `role` (`USER`/`ASSISTANT`/`SYSTEM`); `content TEXT`; nullable token counters; index `(chat_id, created_at)` |
+| `idempotency_keys` | Stored results of idempotent message sends (Phase 6) | `id` PK; unique `(user_id, idempotency_key)`; `chat_id`; `request_hash` (SHA-256 of chatId + content); `response_body LONGTEXT`; index `(created_at)`; FK `user_id` -> `users.id` (`ON DELETE CASCADE`) |
 
 Java mapping:
 
 | Layer | Files |
 |-------|-------|
-| Entities | `entity/User.java`, `entity/Chat.java`, `entity/Message.java`, `entity/Role.java`, `entity/MessageRole.java` |
-| Repositories | `repository/UserRepository.java`, `repository/ChatRepository.java`, `repository/MessageRepository.java` |
+| Entities | `entity/User.java`, `entity/Chat.java`, `entity/Message.java`, `entity/IdempotencyKey.java`, `entity/Role.java`, `entity/MessageRole.java` |
+| Repositories | `repository/UserRepository.java`, `repository/ChatRepository.java`, `repository/MessageRepository.java`, `repository/IdempotencyKeyRepository.java` |
 
 Highlights:
 
@@ -343,9 +356,9 @@ from the JWT principal (`AppUserPrincipal`) - never from the request body or que
 |----------|------|-------------|
 | `GET /api/health` | public | Lightweight liveness probe -> `200` `{ status: "UP", service: "ai-chatbot", timestamp }` |
 | `POST /api/chats` | Bearer | Optional body `{ "title": "..." }` (max 255). Missing/blank title -> `"New chat"`. -> `201` `ChatResponse` `{ id, title, createdAt, updatedAt }` |
-| `GET /api/chats?page=1&size=20` | Bearer | Current user's chats, most recently active first. `page` is 1-based, `size` 1-100 -> `200` `{ content, page, size, totalElements, totalPages, last }` |
+| `GET /api/chats?page=1&size=20` | Bearer | Current user's chats, most recently active first. `page` is 1-based, `size` 1-100 -> `200` `{ content, page, size, totalElements, totalPages, last }`. Page 1 with `size=20` is cached in Redis (Section 10) |
 | `GET /api/chats/{chatId}` | Bearer | Chat metadata + all messages chronologically -> `200` `ChatDetailResponse` `{ ..., messages: [MessageResponse] }`; unknown or foreign chat -> `404` |
-| `POST /api/chats/{chatId}/messages` | Bearer | Body `{ "content": "..." }` (required, max 4000). Calls OpenAI with the chat history, persists `USER` + `ASSISTANT` (with token usage) atomically, bumps chat `updated_at` -> `201` `SendMessageResponse` `{ chatId, userMessage, assistantMessage }`. Provider failures persist nothing: `502` / `503` / `504` (see Section 9) |
+| `POST /api/chats/{chatId}/messages` | Bearer | Body `{ "content": "..." }` (required, max 4000). Calls OpenAI with the chat history, persists `USER` + `ASSISTANT` (with token usage) atomically, bumps chat `updated_at` -> `201` `SendMessageResponse` `{ chatId, userMessage, assistantMessage }`. Provider failures persist nothing: `502` / `503` / `504` (see Section 9). Optional `Idempotency-Key` header replays the first response on retry (`409` if reused with a different body); per-user limit exceeded -> `429` with `Retry-After` (Section 10) |
 | `DELETE /api/chats/{chatId}` | Bearer | Deletes the chat and (by cascade) its messages -> `204`; unknown or foreign chat -> `404` |
 
 Key files:
@@ -420,7 +433,7 @@ Key files:
 |---------|-------|
 | Config (`app.openai.*`, defaults, validation) | `config/OpenAIConfig.java`, `application.yml`, `.env.example` |
 | Provider abstraction (Strategy pattern) | `client/AiClient.java`, `client/AiMessage.java`, `client/AiCompletion.java` |
-| OpenAI Responses API call, timeouts, retries | `client/OpenAIClient.java` |
+| OpenAI Responses API call, timeouts (retries via Resilience4j, Section 10) | `client/OpenAIClient.java`, `client/ResilientAiClient.java` |
 | Send-message use case, history, token usage | `service/MessageService.java`, `dto/SendMessageResponse.java` |
 | Error mapping (`502` / `503` / `504`) | `exception/AiProviderException.java`, `exception/GlobalExceptionHandler.java` |
 
@@ -430,7 +443,7 @@ Behavior highlights:
 - **Conversation context:** the chat's messages in chronological order plus the new user message are sent, capped at the most recent `OPENAI_MAX_HISTORY_MESSAGES` (default 20, including the pending message). MySQL keeps the full history; only the provider payload is trimmed.
 - **No DB transaction held during the HTTP call:** `MessageService` wraps DB work in two short `TransactionTemplate` blocks around the OpenAI call, so a slow provider never pins a HikariCP connection. The user and assistant messages are inserted in one transaction only after the provider succeeds - a provider failure persists nothing and the client can safely retry.
 - **Timeouts:** connection timeout on the JDK `HttpClient` and read timeout on `JdkClientHttpRequestFactory` (`OPENAI_CONNECT_TIMEOUT` / `OPENAI_READ_TIMEOUT`).
-- **Retry policy:** up to `OPENAI_MAX_RETRIES` (default 2) extra attempts for HTTP 429, 5xx and connect/read I/O errors, with exponential backoff (300ms, 600ms, ... capped at 2s) and `Retry-After` support (delta-seconds capped at 5s). Non-retryable 4xx (e.g. bad key 401), malformed JSON and responses without assistant text fail immediately.
+- **Retry policy:** up to `OPENAI_MAX_RETRIES` (default 2) extra attempts for HTTP 429, 5xx and connect/read I/O errors, with exponential backoff (300ms, 600ms, ... capped at 2s) and `Retry-After` support (delta-seconds capped at 5s). Non-retryable 4xx (e.g. bad key 401), malformed JSON and responses without assistant text fail immediately. From Phase 6 the retry loop is executed by Resilience4j (`ResilientAiClient`, Section 10); `OpenAIClient` performs a single attempt and raises `RetryableAiProviderException` for transient errors.
 - **Error mapping:** all provider failures use the standard `ErrorResponse` shape. `503` = `OPENAI_API_KEY` missing ("AI provider is not configured. Set OPENAI_API_KEY.") or upstream 429 after retries; `502` = upstream 4xx / 5xx after retries / unreachable / malformed or empty reply; `504` = read timeout after retries. Upstream response bodies are never forwarded, and the API key is never logged.
 - **Security & cost:** `OPENAI_API_KEY` comes only from the environment (`.env` locally, Secrets Manager on AWS) - never from React, Docker images, `application.yml` or git. Auth, validation and ownership failures short-circuit before any provider call. Token usage is persisted per assistant message for later analytics.
 - **Interview notes:** [`docs/interview-notes/phase-5-openai-integration.md`](docs/interview-notes/phase-5-openai-integration.md) (end-to-end flow, Responses API contract, retries/timeouts, transaction boundaries, token tracking, Q&A).
@@ -446,7 +459,164 @@ $exchange.assistantMessage
 # Without OPENAI_API_KEY the same call returns 503 with the standard ErrorResponse shape
 ```
 
-## 10. Environment variables reference
+## 10. Reliability & caching (Phase 6)
+
+Phase 6 makes the chat endpoint production-grade: every outbound AI call is guarded by Resilience4j, message sends are idempotent, Redis caches the sidebar query and enforces a per-user send limit, usage events are emitted asynchronously, and infrastructure outages degrade to fast `503`s instead of hanging requests.
+
+```mermaid
+flowchart LR
+    REQ["POST /api/chats/:id/messages"] --> IDEM{"Idempotency-Key already stored?"}
+    IDEM -->|same request| REPLAY["replay stored 201 (no provider call)"]
+    IDEM -->|different request| E409["409 Conflict"]
+    IDEM -->|new key| RL["Redis per-user send limit"]
+    RL -->|over limit| E429["429 + Retry-After"]
+    RL --> R["Retry (ResilientAiClient)"]
+    R --> CB["CircuitBreaker"] --> PRL["RateLimiter"] --> BH["Bulkhead"] --> OAI["OpenAIClient"]
+    OAI --> OPENAI["OpenAI Responses API"]
+    OAI -->|success| TX2["TX 2: messages + idempotency row"]
+    TX2 --> EVICT["evict chat:list cache + async usage event"]
+```
+
+### 10.1 Resilience4j guards around the AI call
+
+`ResilientAiClient` (`@Primary AiClient`) wraps `OpenAIClient` in a fixed decorator order:
+
+`Retry( CircuitBreaker( RateLimiter( Bulkhead( OpenAIClient ) ) ) )`
+
+- Retry is outermost, so every attempt passes through the other guards (each failed attempt counts for the circuit breaker and consumes a rate-limiter permit).
+- The circuit breaker sits outside the rate limiter and bulkhead: when it is open, calls fail fast with `503` without touching any guard or the network.
+- The beans are built programmatically in `config/ResilienceConfig` (not annotations) so the composition order is explicit in one place.
+
+| Guard | Default | Env vars | Behaviour |
+|-------|---------|----------|-----------|
+| Retry | 3 total attempts (`OPENAI_MAX_RETRIES=2`) | `OPENAI_MAX_RETRIES` | Retries only `RetryableAiProviderException` (HTTP 429, 5xx, connect/read timeout). Backoff = provider `Retry-After` (delta-seconds capped at 5s) or exponential 300ms x 2^(n-1) capped at 2s. |
+| Circuit breaker | count window 40, min 20 calls, 50% failure rate, open 15s, 3 half-open probes | `AI_CB_SLIDING_WINDOW_SIZE`, `AI_CB_MINIMUM_CALLS`, `AI_CB_FAILURE_RATE_THRESHOLD`, `AI_CB_WAIT_DURATION`, `AI_CB_HALF_OPEN_CALLS` | Counts only retryable provider errors; ignores the other guards' rejections (`RequestNotPermitted`, `BulkheadFullException`, `CallNotPermittedException`). Transitions are logged (`OpenAI circuit breaker transition: CLOSED -> OPEN`). |
+| Rate limiter | 10 calls / 1s, no waiting | `AI_RATE_LIMIT_PER_SECOND`, `AI_RATE_LIMIT_REFRESH_PERIOD` | Protects the provider quota across all users. Rejections are not queued (timeout 0) -> `429 "Too many AI requests. Please slow down and try again."`. |
+| Bulkhead | 5 concurrent calls, no waiting | `AI_BULKHEAD_MAX_CONCURRENT`, `AI_BULKHEAD_MAX_WAIT` | Caps in-flight provider calls so a burst cannot pile up threads -> `503 "AI provider is busy. Please try again shortly."`. |
+
+Why these defaults? A 40/20 window is wide enough that a few transient failures never open the circuit breaker, while a sustained outage does. The bulkhead (5) is independent of the HikariCP pool (10) because no DB connection is held during the HTTP call; it bounds provider concurrency so a slow provider cannot consume every Tomcat request thread.
+
+### 10.2 Error contract (what the client sees)
+
+| Condition | Status | Message |
+|-----------|--------|---------|
+| `OPENAI_API_KEY` empty | `503` | `AI provider is not configured. Set OPENAI_API_KEY.` |
+| Circuit breaker open | `503` | `AI provider is temporarily unavailable (circuit open). Please try again shortly.` |
+| Bulkhead full | `503` | `AI provider is busy. Please try again shortly.` |
+| Provider rate limiter | `429` | `Too many AI requests. Please slow down and try again.` |
+| Per-user send limit | `429` + `Retry-After` | `Too many messages sent. Please wait N seconds and try again.` |
+| `Idempotency-Key` reused with a different body | `409` | `Idempotency-Key '...' was already used with a different request` |
+| `Idempotency-Key` longer than 100 chars | `400` | `Idempotency-Key must be at most 100 characters` |
+| Upstream 429 after retries | `503` | `AI provider is temporarily unavailable (HTTP 429)` |
+| Upstream 4xx / 5xx after retries / malformed reply | `502` | as in Section 9 |
+| Read timeout after retries | `504` | `AI provider timed out` |
+| MySQL or Redis unreachable | `503` | `A backing service is temporarily unavailable. Please retry shortly.` |
+
+All of them use the standard `ErrorResponse` shape. `429` always means "you are sending too fast" (per-user limit -> `Retry-After` header; provider limiter has no header), `409` means the idempotency key was reused for a different request, and `503` / `504` are dependency-side failures.
+
+### 10.3 Idempotent message send
+
+`POST /api/chats/{chatId}/messages` accepts an optional `Idempotency-Key` header (trimmed, max 100 chars). The client generates one key per user action (not per HTTP attempt) and resends the same key on retries/timeouts.
+
+How it works:
+
+1. **TX 1** (short read): ownership check, then lookup `(user_id, idempotency_key)`.
+   - Found and the SHA-256 hash of `chatId + "\n" + content` matches the stored `request_hash` -> return the stored `SendMessageResponse` (`201`) directly. No OpenAI call, no new rows, and no send-limit quota consumed.
+   - Found but the hash differs -> `409 Conflict` (key reused for a different request).
+2. Per-user send limit is checked (Redis).
+3. OpenAI is called (guarded by Resilience4j).
+4. **TX 2**: both messages, `chat.touch()` and the `idempotency_keys` row commit atomically. The row stores the serialized response so a later retry can replay it exactly.
+5. Concurrent duplicate: the unique `(user_id, idempotency_key)` constraint rejects the second TX 2; `MessageService` catches `DataIntegrityViolationException` (the transaction was rolled back, so no duplicate messages exist) and replays the winner's stored response.
+6. Failed sends (provider errors) insert no idempotency row, so the client can retry the same key and the call is attempted again.
+
+Retention: rows older than `IDEMPOTENCY_RETENTION` (24h) are deleted daily at 03:00 by `IdempotencyCleanupJob` (`IDEMPOTENCY_CLEANUP_CRON`) with one range delete on `idx_idempotency_created_at`. Keys are scoped per user: two users using the same key never collide.
+
+Why MySQL and not Redis? The idempotency row must commit atomically with the messages (same ACID transaction), survive a Redis flush and be queryable. A Redis record would add a dual-write consistency problem for a low-volume write.
+
+### 10.4 Redis: chat-list cache and per-user send limit
+
+Redis is a pure accelerator: every Redis call is wrapped in try/catch, logs a warning and falls back (fail-open). If Redis is down the API keeps working from MySQL and sends are allowed.
+
+| Feature | Key | TTL | Notes |
+|---------|-----|-----|-------|
+| Chat-list cache (`ChatListCache`) | `chat:list:{userId}` | `CHAT_LIST_CACHE_TTL` (60s) | Only `GET /api/chats?page=1&size=20` (the sidebar query) is cached; other pages/sizes always hit MySQL. Stored as `PageResponse<ChatResponse>` JSON. Evicted after commit on create/delete and after a successful send, so the sidebar is never stale to the writer. |
+| Per-user send limit (`SendRateLimiter`) | `ratelimit:send:{userId}:{epochMinute}` | 70s | Fixed window per calendar minute; `SEND_RATE_LIMIT_PER_MINUTE` (default 30, `0` disables). `INCR` and the first `EXPIRE` run in one Lua script so the key can never exist without a TTL. Over the limit -> `429` with `Retry-After` set to the seconds left in the minute. |
+
+Details:
+
+- `evictAfterCommit` registers a `TransactionSynchronization.afterCommit` callback so a concurrent list read cannot re-cache the pre-commit state.
+- The limit is checked **after** the idempotent replay check, so client retries with the same key cost no quota.
+- Fixed windows allow a burst of up to 2x the limit across a minute boundary; that is acceptable for a user-facing "slow down" limit (the provider rate limiter and bulkhead protect real capacity). A sliding window or token bucket removes the boundary burst if needed.
+- Why Redis and not an in-memory counter? Cache and limits must be shared across all backend instances; an in-memory counter would allow N times the limit with N instances.
+
+### 10.5 Async usage analytics (log or SQS)
+
+After a successful exchange `MessageService` builds a `UsageEvent` (`eventId` UUID, `eventType: "message.usage"`, `userId`, `chatId`, `assistantMessageId`, `model`, `promptTokens`, `completionTokens`, `totalTokens`, `occurredAt`) and calls `UsageEventPublisher.publish(...)`. The call is fire-and-forget on a dedicated `analyticsExecutor` (`@Async("analyticsExecutor")`, 1-2 threads, bounded queue 200), so a slow or broken sink never delays or fails the chat response.
+
+| `USAGE_ANALYTICS_SQS_ENABLED` | Publisher | Sink |
+|-------------------------------|-----------|------|
+| `false` (default, local) | `LogUsageEventPublisher` | JSON line in the application log (`usage event {...}` on an `analytics-N` thread) - a log shipper / CloudWatch Logs metric filter can aggregate it |
+| `true` (AWS) | `SqsUsageEventPublisher` | JSON message to `USAGE_ANALYTICS_QUEUE_URL` via AWS SDK v2; credentials come from the default provider chain (env, profile, task IAM role) |
+
+Events carry identifiers and token counters only - never message content - so they can feed billing or dashboards without exposing conversations. Delivery is best effort: publish failures are logged and swallowed. The SQS queue is expected to have a redrive policy (`maxReceiveCount` -> DLQ) so a message that keeps failing does not block the queue, and an at-least-once consumer deduplicates on `eventId`. A transactional outbox would be the next step if events must never be lost (Phase 12 system design).
+
+### 10.6 Graceful degradation
+
+| Dependency down | What happens |
+|-----------------|--------------|
+| OpenAI | Send returns `502` / `503` / `504` (Section 9); after repeated failures the circuit breaker opens and later sends fail fast with `503` without a network call. Auth, chat CRUD, listing and health still work. |
+| Redis | Cache reads/writes/evictions log `Redis chat-list cache ... failed` and fall through to MySQL; the send limiter logs `Redis send rate limiter unavailable, allowing request` and allows the send. When Redis returns, the cache repopulates on the next list call. |
+| MySQL | HikariCP fails fast: `connection-timeout` = `DB_CONNECTION_TIMEOUT` (3000 ms) and `validation-timeout` = `DB_VALIDATION_TIMEOUT` (2000 ms) - Hikari binds both as plain **milliseconds**, not `Duration` strings. Requests answer `503` within ~3s instead of hanging. `JwtAuthenticationFilter` returns `503` (not `401`) when a token is valid but the user store cannot be reached. `GlobalExceptionHandler` maps `CannotCreateTransactionException`, `DataAccessResourceFailureException`, `QueryTimeoutException`, `RedisConnectionFailureException` and wrapped `AuthenticationException` causes to `503 "A backing service is temporarily unavailable. Please retry shortly."`. |
+
+Pool exhaustion (all 10 connections busy) surfaces as a Hikari connection timeout and the same `503`. This is why Phase 5 keeps the AI HTTP call outside any transaction: a 30s provider call holding a connection would exhaust a pool of 10 with 10 concurrent slow chats and stall the whole API.
+
+Health endpoints:
+
+- `GET /api/health` - always `200 {"status":"UP",...}`: a liveness probe that touches no dependency.
+- `GET /actuator/health` - `200 UP` only while MySQL and Redis are reachable; returns `503` with `status: "DOWN"` when a dependency is down (readiness probe for ALB / ECS).
+
+Key files:
+
+| Concern | Files |
+|---------|-------|
+| Resilience4j beans & config | `config/ResilienceConfig.java`, `config/ResilienceProperties.java`, `application.yml` (`app.resilience.*`) |
+| Guarded AI client | `client/ResilientAiClient.java`, `client/OpenAIClient.java`, `exception/RetryableAiProviderException.java` |
+| Idempotency | `controller/ChatController.java`, `service/MessageService.java`, `entity/IdempotencyKey.java`, `repository/IdempotencyKeyRepository.java`, `exception/IdempotencyConflictException.java`, `service/IdempotencyCleanupJob.java` |
+| Redis cache & per-user limit | `service/ChatListCache.java`, `service/SendRateLimiter.java`, `config/CacheProperties.java`, `config/RateLimitProperties.java`, `exception/RateLimitExceededException.java` |
+| Async usage analytics | `analytics/UsageEvent.java`, `analytics/UsageEventPublisher.java`, `analytics/LogUsageEventPublisher.java`, `analytics/SqsUsageEventPublisher.java`, `config/AsyncConfig.java`, `config/AnalyticsProperties.java`, `config/SchedulingConfig.java` |
+| Graceful degradation (`503`) | `exception/GlobalExceptionHandler.java`, `security/JwtAuthenticationFilter.java`, `application.yml` (Hikari ms timeouts) |
+
+- **Postman:** the Phase 6 requests are in `docs/postman/ai-chatbot.postman_collection.json` (idempotent send + replay, 409 and 400 error examples).
+- **Interview notes:** [`docs/interview-notes/phase-6-reliability-caching.md`](docs/interview-notes/phase-6-reliability-caching.md) (503s vs 502s vs 504s, pool exhaustion, timeout budgets, circuit breaker semantics, idempotency, fail-open, Q&A).
+
+Try it (PowerShell, backend running, `$token` from Section 7 and `$chat` from Section 8):
+
+```powershell
+$base = "http://localhost:8080"
+
+# 1. Idempotent send: same key + same body replays the first 201 (no second OpenAI call)
+$key = [guid]::NewGuid().ToString()
+$idem = @{ Authorization = "Bearer $token"; "Idempotency-Key" = $key }
+$first = Invoke-RestMethod -Uri "$base/api/chats/$($chat.id)/messages" -Method Post -Headers $idem -ContentType "application/json" `
+  -Body (@{ content = "Hello again" } | ConvertTo-Json)
+$replay = Invoke-RestMethod -Uri "$base/api/chats/$($chat.id)/messages" -Method Post -Headers $idem -ContentType "application/json" `
+  -Body (@{ content = "Hello again" } | ConvertTo-Json)
+$first.assistantMessage.id -eq $replay.assistantMessage.id   # True
+
+# 2. Same key with a different body -> 409 Conflict (standard ErrorResponse shape)
+try {
+  Invoke-RestMethod -Uri "$base/api/chats/$($chat.id)/messages" -Method Post -Headers $idem -ContentType "application/json" `
+    -Body (@{ content = "Different text" } | ConvertTo-Json)
+} catch { $_.Exception.Response.StatusCode.value__ }   # 409
+
+# 3. Inspect the Redis side (cache entry + per-minute send counter)
+docker exec ai-chatbot-redis redis-cli KEYS "chat:list:*"
+docker exec ai-chatbot-redis redis-cli KEYS "ratelimit:send:*"
+```
+
+> The chat list is cached for `CHAT_LIST_CACHE_TTL` (60s); creates, sends and deletes evict it immediately.
+
+## 11. Environment variables reference
 
 | Variable | Default | Used from |
 |----------|---------|-----------|
@@ -465,10 +635,23 @@ $exchange.assistantMessage
 | `JWT_SECRET` | *(empty -> ephemeral dev key)* | Phase 3 |
 | `JWT_EXPIRATION` | `15m` | Phase 3 |
 | `CORS_ALLOWED_ORIGINS` | `http://localhost:5173` | Phase 3 |
+| `REDIS_HOST` / `REDIS_PORT` | `localhost` / `6379` | Phase 6 |
+| `REDIS_TIMEOUT` / `REDIS_CONNECT_TIMEOUT` | `2s` / `2s` | Phase 6 |
+| `CHAT_LIST_CACHE_TTL` | `60s` | Phase 6 |
+| `SEND_RATE_LIMIT_PER_MINUTE` | `30` (`0` disables) | Phase 6 |
+| `DB_CONNECTION_TIMEOUT` / `DB_VALIDATION_TIMEOUT` | `3000` / `2000` (milliseconds) | Phase 6 (HikariCP) |
+| `DB_POOL_MAX_SIZE` / `DB_POOL_MIN_IDLE` | `10` / `2` | Phase 6 (HikariCP) |
+| `AI_CB_SLIDING_WINDOW_SIZE` / `AI_CB_MINIMUM_CALLS` | `40` / `20` | Phase 6 |
+| `AI_CB_FAILURE_RATE_THRESHOLD` / `AI_CB_WAIT_DURATION` / `AI_CB_HALF_OPEN_CALLS` | `50` / `15s` / `3` | Phase 6 |
+| `AI_RATE_LIMIT_PER_SECOND` / `AI_RATE_LIMIT_REFRESH_PERIOD` | `10` / `1s` | Phase 6 |
+| `AI_BULKHEAD_MAX_CONCURRENT` / `AI_BULKHEAD_MAX_WAIT` | `5` / `0ms` | Phase 6 |
+| `IDEMPOTENCY_RETENTION` / `IDEMPOTENCY_CLEANUP_CRON` | `24h` / `0 0 3 * * *` | Phase 6 |
+| `USAGE_ANALYTICS_SQS_ENABLED` | `false` | Phase 6 |
+| `USAGE_ANALYTICS_QUEUE_URL` / `AWS_REGION` | *(empty)* / `us-east-1` | Phase 6 |
 
 **Secret rules:** never commit `.env`, never put `OPENAI_API_KEY` in React code, Docker images, `application.yml` or GitHub logs. On AWS the values come from Secrets Manager.
 
-## 11. Phase plan
+## 12. Phase plan
 
 See [PROGRESS.md](PROGRESS.md) for the checklist. Phases:
 
@@ -477,7 +660,7 @@ See [PROGRESS.md](PROGRESS.md) for the checklist. Phases:
 3. Spring Security, registration, login, JWT
 4. Chat & Message REST APIs, validation, exception handling
 5. OpenAI integration (Responses API, timeouts, token tracking)
-6. Reliability: caching (Redis), rate limiting, circuit breaker, idempotency
+6. Reliability: Resilience4j, Redis caching & rate limits, idempotency, async usage analytics, graceful degradation
 7. Testing: JUnit 5, Mockito, integration tests, Postman
 8. React frontend
 9. Docker & Docker Compose

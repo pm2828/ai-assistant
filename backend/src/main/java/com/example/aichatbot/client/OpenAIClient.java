@@ -2,6 +2,7 @@ package com.example.aichatbot.client;
 
 import com.example.aichatbot.config.OpenAIConfig;
 import com.example.aichatbot.exception.AiProviderException;
+import com.example.aichatbot.exception.RetryableAiProviderException;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import org.slf4j.Logger;
@@ -27,10 +28,12 @@ import java.util.concurrent.TimeUnit;
  *
  * <p>This is the only class that knows the provider's wire format. It maps the
  * provider response into {@link AiCompletion}, enforces connect/read timeouts and
- * retries transient failures (HTTP 429, 5xx, network errors, timeouts) with
- * exponential backoff that honours {@code Retry-After}. Non-retryable errors fail
- * immediately as {@link AiProviderException}; the API key is only ever sent in the
- * {@code Authorization} header and is never logged.
+ * performs exactly ONE attempt per call. Transient failures (HTTP 429, 5xx,
+ * timeouts, connection errors) are raised as {@link RetryableAiProviderException}
+ * so the Resilience4j gateway in {@code ResilientAiClient} can retry them with
+ * backoff and count them against the circuit breaker. Non-retryable errors fail
+ * immediately as {@link AiProviderException}; the API key is only ever sent in
+ * the {@code Authorization} header and is never logged.
  */
 @Component
 public class OpenAIClient implements AiClient {
@@ -38,8 +41,6 @@ public class OpenAIClient implements AiClient {
     private static final Logger log = LoggerFactory.getLogger(OpenAIClient.class);
 
     private static final String RESPONSES_PATH = "/responses";
-    private static final long BASE_BACKOFF_MS = 300L;
-    private static final long MAX_BACKOFF_MS = 2_000L;
     private static final long MAX_RETRY_AFTER_MS = 5_000L;
 
     private final OpenAIConfig config;
@@ -73,43 +74,36 @@ public class OpenAIClient implements AiClient {
                 conversation.stream().map(m -> new InputMessage(m.role(), m.content())).toList(),
                 false);
 
-        int maxAttempts = config.maxRetries() + 1;
-        for (int attempt = 1; ; attempt++) {
-            try {
-                ResponsesResponse response = restClient.post()
-                        .uri(RESPONSES_PATH)
-                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + config.apiKey())
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .accept(MediaType.APPLICATION_JSON)
-                        .body(payload)
-                        .retrieve()
-                        .body(ResponsesResponse.class);
-                return toCompletion(response);
-            } catch (RestClientResponseException ex) {
-                int status = ex.getStatusCode().value();
-                boolean retryable = status == 429 || status >= 500;
-                log.warn("OpenAI Responses API returned HTTP {} (attempt {}/{})", status, attempt, maxAttempts);
-                if (!retryable) {
-                    throw new AiProviderException(HttpStatus.BAD_GATEWAY,
-                            "AI provider rejected the request (HTTP " + status + ")");
-                }
-                if (attempt >= maxAttempts) {
-                    throw new AiProviderException(mapExhaustedStatus(status),
-                            "AI provider is temporarily unavailable (HTTP " + status + ")");
-                }
-                pauseBeforeRetry(attempt, ex);
-            } catch (ResourceAccessException ex) {
-                boolean timedOut = isTimeout(ex);
-                log.warn("OpenAI Responses API I/O error (attempt {}/{}): {}", attempt, maxAttempts, ex.getMessage());
-                if (attempt >= maxAttempts) {
-                    throw new AiProviderException(timedOut ? HttpStatus.GATEWAY_TIMEOUT : HttpStatus.BAD_GATEWAY,
-                            timedOut ? "AI provider timed out" : "Could not reach AI provider");
-                }
-                pauseBeforeRetry(attempt, null);
-            } catch (RestClientException ex) {
-                log.warn("OpenAI Responses API returned an unusable response: {}", ex.getMessage());
-                throw new AiProviderException(HttpStatus.BAD_GATEWAY, "AI provider returned an unexpected response");
+        try {
+            ResponsesResponse response = restClient.post()
+                    .uri(RESPONSES_PATH)
+                    .header(HttpHeaders.AUTHORIZATION, "Bearer " + config.apiKey())
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .accept(MediaType.APPLICATION_JSON)
+                    .body(payload)
+                    .retrieve()
+                    .body(ResponsesResponse.class);
+            return toCompletion(response);
+        } catch (RestClientResponseException ex) {
+            int status = ex.getStatusCode().value();
+            log.warn("OpenAI Responses API returned HTTP {}", status);
+            if (status == 429 || status >= 500) {
+                throw new RetryableAiProviderException(mapExhaustedStatus(status),
+                        "AI provider is temporarily unavailable (HTTP " + status + ")",
+                        retryAfterMillis(ex));
             }
+            throw new AiProviderException(HttpStatus.BAD_GATEWAY,
+                    "AI provider rejected the request (HTTP " + status + ")");
+        } catch (ResourceAccessException ex) {
+            boolean timedOut = isTimeout(ex);
+            log.warn("OpenAI Responses API I/O error: {}", ex.getMessage());
+            throw new RetryableAiProviderException(
+                    timedOut ? HttpStatus.GATEWAY_TIMEOUT : HttpStatus.BAD_GATEWAY,
+                    timedOut ? "AI provider timed out" : "Could not reach AI provider",
+                    -1);
+        } catch (RestClientException ex) {
+            log.warn("OpenAI Responses API returned an unusable response: {}", ex.getMessage());
+            throw new AiProviderException(HttpStatus.BAD_GATEWAY, "AI provider returned an unexpected response");
         }
     }
 
@@ -137,19 +131,6 @@ public class OpenAIClient implements AiClient {
                 usage != null ? usage.inputTokens() : null,
                 usage != null ? usage.completionTokens() : null,
                 usage != null ? usage.totalTokens() : null);
-    }
-
-    private void pauseBeforeRetry(int attempt, RestClientResponseException lastError) {
-        long delayMs = retryAfterMillis(lastError);
-        if (delayMs < 0) {
-            delayMs = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * (1L << Math.min(attempt - 1, 10)));
-        }
-        try {
-            Thread.sleep(delayMs);
-        } catch (InterruptedException ex) {
-            Thread.currentThread().interrupt();
-            throw new AiProviderException(HttpStatus.SERVICE_UNAVAILABLE, "AI request was interrupted");
-        }
     }
 
     /** {@code Retry-After} delta-seconds header, capped so a client never waits too long. */

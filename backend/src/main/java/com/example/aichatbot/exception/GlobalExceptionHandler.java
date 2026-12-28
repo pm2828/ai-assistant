@@ -3,12 +3,18 @@ package com.example.aichatbot.exception;
 import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.dao.DataAccessException;
+import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.dao.QueryTimeoutException;
+import org.springframework.data.redis.RedisConnectionFailureException;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.core.AuthenticationException;
+import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.validation.FieldError;
 import org.springframework.web.HttpMediaTypeNotAcceptableException;
 import org.springframework.web.HttpMediaTypeNotSupportedException;
@@ -33,6 +39,8 @@ import java.util.Map;
 public class GlobalExceptionHandler {
 
     private static final Logger log = LoggerFactory.getLogger(GlobalExceptionHandler.class);
+    private static final String BACKING_SERVICE_MESSAGE =
+            "A backing service is temporarily unavailable. Please retry shortly.";
 
     /** Bean Validation failures on {@code @Valid @RequestBody} DTOs. */
     @ExceptionHandler(MethodArgumentNotValidException.class)
@@ -122,6 +130,41 @@ public class GlobalExceptionHandler {
         return build(HttpStatus.CONFLICT, ex.getMessage(), request);
     }
 
+    /** Per-user send limit (Redis counter) exceeded: 429 with a Retry-After header. */
+    @ExceptionHandler(RateLimitExceededException.class)
+    public ResponseEntity<ErrorResponse> handleRateLimitExceeded(RateLimitExceededException ex,
+                                                                 HttpServletRequest request) {
+        log.warn("Rate limit exceeded on {} {}: {}", request.getMethod(), request.getRequestURI(), ex.getMessage());
+        return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                .header(HttpHeaders.RETRY_AFTER, String.valueOf(ex.getRetryAfterSeconds()))
+                .body(ErrorResponse.of(HttpStatus.TOO_MANY_REQUESTS, ex.getMessage(), request.getRequestURI()));
+    }
+
+    /** Same Idempotency-Key reused for a different chat or message content. */
+    @ExceptionHandler(IdempotencyConflictException.class)
+    public ResponseEntity<ErrorResponse> handleIdempotencyConflict(IdempotencyConflictException ex,
+                                                                   HttpServletRequest request) {
+        return build(HttpStatus.CONFLICT, ex.getMessage(), request);
+    }
+
+    /**
+     * Infrastructure failures that are not the caller's fault: MySQL unreachable
+     * (connection pool timeout or broken connection) or Redis unreachable.
+     * Answered with 503 so clients know the same request can be retried later.
+     */
+    @ExceptionHandler({
+            CannotCreateTransactionException.class,
+            DataAccessResourceFailureException.class,
+            QueryTimeoutException.class,
+            RedisConnectionFailureException.class
+    })
+    public ResponseEntity<ErrorResponse> handleBackingServiceUnavailable(Exception ex,
+                                                                         HttpServletRequest request) {
+        log.warn("Backing service unavailable on {} {}: {}",
+                request.getMethod(), request.getRequestURI(), ex.getMessage());
+        return build(HttpStatus.SERVICE_UNAVAILABLE, BACKING_SERVICE_MESSAGE, request);
+    }
+
     /**
      * AI provider failure (not configured, timeout, upstream error or exhausted
      * retries). Expected upstream condition, so only a warning is logged.
@@ -146,6 +189,13 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(AuthenticationException.class)
     public ResponseEntity<ErrorResponse> handleAuthentication(AuthenticationException ex,
                                                               HttpServletRequest request) {
+        if (isBackingServiceFailure(ex)) {
+            // Spring Security wraps UserDetailsService failures (e.g. MySQL down) into
+            // InternalAuthenticationServiceException - that is a 503, not bad credentials.
+            log.warn("Authentication unavailable on {} {}: {}",
+                    request.getMethod(), request.getRequestURI(), ex.getMessage());
+            return build(HttpStatus.SERVICE_UNAVAILABLE, BACKING_SERVICE_MESSAGE, request);
+        }
         return build(HttpStatus.UNAUTHORIZED, "Invalid username/email or password", request);
     }
 
@@ -160,6 +210,20 @@ public class GlobalExceptionHandler {
     public ResponseEntity<ErrorResponse> handleUnexpected(Exception ex, HttpServletRequest request) {
         log.error("Unexpected error on {} {}", request.getMethod(), request.getRequestURI(), ex);
         return build(HttpStatus.INTERNAL_SERVER_ERROR, "An unexpected error occurred", request);
+    }
+
+    private static boolean isBackingServiceFailure(Throwable error) {
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            if (cause instanceof DataAccessException
+                    || cause instanceof CannotCreateTransactionException
+                    || cause instanceof RedisConnectionFailureException) {
+                return true;
+            }
+            if (cause.getCause() == cause) {
+                break;
+            }
+        }
+        return false;
     }
 
     private static ResponseEntity<ErrorResponse> build(HttpStatus status, String message, HttpServletRequest request) {

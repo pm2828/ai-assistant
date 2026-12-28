@@ -1,8 +1,8 @@
 {
   "info": {
     "_postman_id": "b7f1a8c4-3c1e-4f7e-9a6d-2f5e7c9a1b20",
-    "name": "AI Chatbot API (Phase 5)",
-    "description": "Chat & message endpoints with Bearer JWT auth and OpenAI replies.\n\nHow to use:\n1. Run 'Auth / Register' (once) and 'Auth / Login' - Login stores {{token}} automatically.\n2. Run 'Chats / Create chat' - it stores {{chatId}} automatically.\n3. Run the other chat requests in any order.\n\n'Send message' calls the OpenAI Responses API, so the backend needs OPENAI_API_KEY. Without it the endpoint returns 503; provider errors return 502 / 504 with the standard ErrorResponse shape.\n\nPublic endpoints: Health, Register, Login. Everything else needs the Bearer token.",
+    "name": "AI Chatbot API (Phase 6)",
+    "description": "Chat & message endpoints with Bearer JWT auth, OpenAI replies and Phase 6 reliability features (idempotency, Redis cache, rate limits, circuit breaker).\n\nHow to use:\n1. Run 'Auth / Register' (once) and 'Auth / Login' - Login stores {{token}} automatically.\n2. Run 'Chats / Create chat' - it stores {{chatId}} automatically.\n3. Run the other chat requests in any order. For the idempotency examples run 'idempotent send' first (it generates {{idempotencyKey}}), then 'idempotent replay', then the 409 error example.\n\n'Send message' calls the OpenAI Responses API, so the backend needs OPENAI_API_KEY. Without it the endpoint returns 503; provider errors return 502 / 503 / 504 with the standard ErrorResponse shape. Optional Idempotency-Key header: same key + same body replays the stored 201 response; same key + different body -> 409. Per-user send limit exceeded -> 429 with Retry-After; AI provider busy / circuit open / Redis or MySQL unavailable -> 503 with the same error shape.\n\nPublic endpoints: Health, Register, Login. Everything else needs the Bearer token.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "auth": {
@@ -26,6 +26,18 @@
     },
     {
       "key": "chatId",
+      "value": ""
+    },
+    {
+      "key": "idempotencyKey",
+      "value": ""
+    },
+    {
+      "key": "firstUserMessageId",
+      "value": ""
+    },
+    {
+      "key": "firstAssistantMessageId",
       "value": ""
     }
   ],
@@ -301,7 +313,7 @@
                 }
               ]
             },
-            "description": "Lists only the authenticated user's chats, most recently active first. Expected 200: { content: [ChatResponse], page, size, totalElements, totalPages, last }."
+            "description": "Lists only the authenticated user's chats, most recently active first. Expected 200: { content: [ChatResponse], page, size, totalElements, totalPages, last }. Page 1 with size 20 is cached in Redis for CHAT_LIST_CACHE_TTL (default 60s) and evicted when a chat is created, receives a message or is deleted; other pages always read MySQL. If Redis is down the endpoint still works from MySQL."
           },
           "response": []
         },
@@ -385,7 +397,129 @@
                 "messages"
               ]
             },
-            "description": "Full conversation turn: trims the USER message, sends the chat history plus the new message to the OpenAI Responses API, then persists USER + ASSISTANT (with token usage) atomically and bumps the chat's updated_at (so it moves to the top of GET /api/chats). Expected 201 SendMessageResponse { chatId, userMessage, assistantMessage }. Missing/blank content or > 4000 chars -> 400 before any provider call; unknown/foreign chat -> 404. Provider failures persist nothing: not configured / 429 after retries -> 503, upstream 4xx / 5xx after retries / malformed reply -> 502, read timeout -> 504."
+            "description": "Full conversation turn: trims the USER message, sends the chat history plus the new message to the OpenAI Responses API (guarded by Resilience4j: retry with backoff, circuit breaker, provider rate limiter, bulkhead), then persists USER + ASSISTANT (with token usage) atomically and bumps the chat's updated_at (so it moves to the top of GET /api/chats and evicts the cached list). An async usage event is logged/published after the exchange; analytics failures never affect the response. Expected 201 SendMessageResponse { chatId, userMessage, assistantMessage }. Missing/blank content or > 4000 chars -> 400 before any provider call; unknown/foreign chat -> 404. Optional Idempotency-Key header (max 100 chars): same key + same chat/content replays the stored 201 response without calling OpenAI or inserting messages; same key with a different request -> 409; keys are scoped per user and kept 24h. Per-user limit (SEND_RATE_LIMIT_PER_MINUTE, default 30) -> 429 with Retry-After. Provider failures persist nothing: not configured / 429 after retries -> 503, upstream 4xx / 5xx after retries / malformed reply -> 502, read timeout -> 504; open circuit -> 503 'circuit open'; provider busy -> 503; provider rate limiter -> 429."
+          },
+          "response": []
+        },
+        {
+          "name": "POST /api/chats/{chatId}/messages - idempotent send (Idempotency-Key)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Fresh key per run so this send, the replay and the 409 example can be run in order.",
+                  "const key = 'pm-' + Date.now() + '-' + Math.floor(Math.random() * 1000000);",
+                  "pm.collectionVariables.set('idempotencyKey', key);",
+                  "pm.collectionVariables.set('firstUserMessageId', '');",
+                  "pm.collectionVariables.set('firstAssistantMessageId', '');"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 201', () => pm.response.to.have.status(201));",
+                  "if (pm.response.code === 201) {",
+                  "  const json = pm.response.json();",
+                  "  pm.collectionVariables.set('firstUserMessageId', String(json.userMessage.id));",
+                  "  pm.collectionVariables.set('firstAssistantMessageId', String(json.assistantMessage.id));",
+                  "  pm.test('assistant reply present', () => pm.expect(json.assistantMessage.content).to.be.a('string').and.not.empty);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{idempotencyKey}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"content\": \"Idempotent hello\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/chats/{{chatId}}/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "chats",
+                "{{chatId}}",
+                "messages"
+              ]
+            },
+            "description": "Optional Idempotency-Key header (trimmed, max 100 chars). The exchange and an idempotency_keys row keyed by (user, key) commit in the same transaction; the row stores a SHA-256 hash of chatId + content and the serialized response. The test stores the message ids so 'idempotent replay' can prove it receives the same exchange."
+          },
+          "response": []
+        },
+        {
+          "name": "POST /api/chats/{chatId}/messages - idempotent replay (same key, no new provider call)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 201 (replayed)', () => pm.response.to.have.status(201));",
+                  "const json = pm.response.json();",
+                  "pm.test('same user message id as the first send', () => pm.expect(String(json.userMessage.id)).to.eql(pm.collectionVariables.get('firstUserMessageId')));",
+                  "pm.test('same assistant message id as the first send', () => pm.expect(String(json.assistantMessage.id)).to.eql(pm.collectionVariables.get('firstAssistantMessageId')));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{idempotencyKey}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"content\": \"Idempotent hello\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/chats/{{chatId}}/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "chats",
+                "{{chatId}}",
+                "messages"
+              ]
+            },
+            "description": "Run after 'idempotent send'. Same key + same chat + same content returns the stored 201 response with the original message ids: no OpenAI call, no new rows, and no send-rate-limit quota consumed."
           },
           "response": []
         },
@@ -546,6 +680,108 @@
               ]
             },
             "description": "Same 404 response is returned for a chat that does not exist and for a chat owned by another user (ownership isolation without leaking existence)."
+          },
+          "response": []
+        },
+        {
+          "name": "POST /api/chats/{chatId}/messages - Idempotency-Key reused with a different body -> 409",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 409', () => pm.response.to.have.status(409));",
+                  "pm.test('message mentions the key was already used', () => pm.expect(pm.response.json().message).to.include('already used with a different request'));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{idempotencyKey}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"content\": \"Something else\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/chats/{{chatId}}/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "chats",
+                "{{chatId}}",
+                "messages"
+              ]
+            },
+            "description": "Run after 'idempotent send'. A key is bound to one request (chat id + content): reusing it for different content or another chat is a client bug and returns 409 without calling OpenAI. The stored response of the first request is untouched."
+          },
+          "response": []
+        },
+        {
+          "name": "POST /api/chats/{chatId}/messages - Idempotency-Key longer than 100 chars -> 400",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 400', () => pm.response.to.have.status(400));",
+                  "pm.test('message mentions the 100 char limit', () => pm.expect(pm.response.json().message).to.include('at most 100 characters'));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"content\": \"Long key\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/chats/{{chatId}}/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "chats",
+                "{{chatId}}",
+                "messages"
+              ]
+            },
+            "description": "101-character Idempotency-Key. Expected 400 before any provider call; 100 characters is the limit because the column is VARCHAR(100)."
           },
           "response": []
         }

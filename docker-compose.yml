@@ -1,13 +1,14 @@
 # Local development infrastructure for the AI Chatbot.
-# Phase 1: MySQL only.
+# Phase 1: MySQL only. Phase 6: adds Redis (cache + rate limits).
 # Phase 9: backend + frontend services are added here.
 #
 # Usage (from the project root):
 #   docker compose up -d mysql
+#   docker compose up -d redis
 #   docker compose ps
 #   docker compose logs -f mysql
-#   docker compose down            (keeps data volume)
-#   docker compose down -v         (removes data volume)
+#   docker compose down            (keeps data volumes)
+#   docker compose down -v         (removes data volumes)
 
 services:
   mysql:
@@ -35,5 +36,24 @@ services:
       retries: 5
       start_period: 30s
 
+  redis:
+    image: redis:7-alpine
+    container_name: ai-chatbot-redis
+    restart: unless-stopped
+    # AOF persistence keeps cached data across restarts (cache is rebuildable,
+    # so losing it would only cause extra DB reads).
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
 volumes:
   mysql-data:
+  redis-data:

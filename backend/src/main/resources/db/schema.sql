@@ -62,3 +62,24 @@ CREATE TABLE IF NOT EXISTS messages (
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4
   COLLATE = utf8mb4_0900_ai_ci;
+
+-- Phase 6: idempotency records for POST /api/chats/{chatId}/messages.
+-- One row per (user, Idempotency-Key) stores the original response so a retry
+-- (network timeout, double click) replays it instead of calling OpenAI again.
+-- Rows older than app.idempotency.retention are purged by a scheduled job.
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+    id              BIGINT       NOT NULL AUTO_INCREMENT,
+    user_id         BIGINT       NOT NULL,
+    idempotency_key VARCHAR(100) NOT NULL,
+    chat_id         BIGINT       NOT NULL,
+    request_hash    VARCHAR(64)  NOT NULL,  -- SHA-256 of chatId + content; detects key reuse
+    response_body   LONGTEXT     NOT NULL,  -- serialized SendMessageResponse returned on replay
+    created_at      DATETIME(6)  NOT NULL,
+    PRIMARY KEY (id),
+    CONSTRAINT uk_idempotency_user_key UNIQUE (user_id, idempotency_key),
+    KEY idx_idempotency_created_at (created_at),
+    CONSTRAINT fk_idempotency_user FOREIGN KEY (user_id)
+        REFERENCES users (id) ON DELETE CASCADE
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4
+  COLLATE = utf8mb4_0900_ai_ci;

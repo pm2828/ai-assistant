@@ -21,6 +21,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
+import java.util.Optional;
 
 /**
  * Chat use cases: list, create, read and delete. Sending messages (AI call)
@@ -29,44 +30,64 @@ import java.util.List;
  * <p>Every method takes the authenticated user id and looks chats up through
  * {@code findByIdAndOwner_Id}, so a user can never read, modify or delete another
  * user's chat: a foreign chat id simply resolves to "Chat not found" (404).
+ *
+ * <p>The first page of the chat list is served from Redis ({@link ChatListCache})
+ * and invalidated whenever the list changes.
  */
 @Service
 public class ChatService {
 
     private static final String DEFAULT_TITLE = "New chat";
     private static final int MAX_PAGE_SIZE = 100;
+    private static final int DEFAULT_PAGE_SIZE = 20;
 
     private final ChatRepository chatRepository;
     private final MessageRepository messageRepository;
     private final UserRepository userRepository;
     private final ChatMapper chatMapper;
     private final MessageMapper messageMapper;
+    private final ChatListCache chatListCache;
 
     public ChatService(ChatRepository chatRepository,
                        MessageRepository messageRepository,
                        UserRepository userRepository,
                        ChatMapper chatMapper,
-                       MessageMapper messageMapper) {
+                       MessageMapper messageMapper,
+                       ChatListCache chatListCache) {
         this.chatRepository = chatRepository;
         this.messageRepository = messageRepository;
         this.userRepository = userRepository;
         this.chatMapper = chatMapper;
         this.messageMapper = messageMapper;
+        this.chatListCache = chatListCache;
     }
 
     /**
-     * Returns the owner's chats, most recently active first.
+     * Returns the owner's chats, most recently active first. Page 1 with the
+     * default page size is cached in Redis for {@code app.cache.chat-list-ttl}.
      *
      * @param page 1-based page number
      * @param size page size (1-100)
      */
-    @Transactional(readOnly = true)
     public PageResponse<ChatResponse> listChats(Long ownerId, int page, int size) {
         validatePagination(page, size);
+        boolean cacheable = page == 1 && size == DEFAULT_PAGE_SIZE;
+        if (cacheable) {
+            Optional<PageResponse<ChatResponse>> cached = chatListCache.get(ownerId);
+            if (cached.isPresent()) {
+                return cached.get();
+            }
+        }
+        // The lookup does not need an explicit transaction: it is a single repository
+        // query and the cache must not be touched while a JDBC connection is held.
         Pageable pageable = PageRequest.of(page - 1, size,
                 Sort.by(Sort.Order.desc("updatedAt"), Sort.Order.desc("id")));
         Page<Chat> chats = chatRepository.findByOwner_Id(ownerId, pageable);
-        return PageResponse.of(chats.map(chatMapper::toResponse), page);
+        PageResponse<ChatResponse> response = PageResponse.of(chats.map(chatMapper::toResponse), page);
+        if (cacheable) {
+            chatListCache.put(ownerId, response);
+        }
+        return response;
     }
 
     /** Creates an empty chat; a missing or blank title becomes "New chat". */
@@ -76,7 +97,9 @@ public class ChatService {
                 ? DEFAULT_TITLE
                 : request.title().trim();
         Chat chat = new Chat(userRepository.getReferenceById(ownerId), title);
-        return chatMapper.toResponse(chatRepository.saveAndFlush(chat));
+        ChatResponse response = chatMapper.toResponse(chatRepository.saveAndFlush(chat));
+        chatListCache.evictAfterCommit(ownerId);
+        return response;
     }
 
     /** Chat metadata plus all messages in chronological order. */
@@ -95,6 +118,7 @@ public class ChatService {
     public void deleteChat(Long ownerId, Long chatId) {
         Chat chat = findOwnedChat(ownerId, chatId);
         chatRepository.delete(chat);
+        chatListCache.evictAfterCommit(ownerId);
     }
 
     private Chat findOwnedChat(Long ownerId, Long chatId) {

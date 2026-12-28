@@ -17,6 +17,7 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseStatus;
@@ -64,13 +65,19 @@ public class ChatController {
     /**
      * Sends a user message to the AI provider, persists the user message and the
      * assistant reply, and returns both.
+     *
+     * <p>Supplying an {@code Idempotency-Key} header makes the call safe to retry:
+     * the same key with the same body replays the stored response instead of
+     * calling the AI provider again, and the same key with a different body is
+     * rejected with 409.
      */
     @PostMapping("/{chatId}/messages")
     @ResponseStatus(HttpStatus.CREATED)
     public SendMessageResponse sendMessage(@AuthenticationPrincipal AppUserPrincipal principal,
                                            @PathVariable Long chatId,
+                                           @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
                                            @Valid @RequestBody SendMessageRequest request) {
-        return messageService.sendMessage(principal.getId(), chatId, request);
+        return messageService.sendMessage(principal.getId(), chatId, request, idempotencyKey);
     }
 
     /** Deletes a chat and all of its messages. */
