@@ -1,0 +1,39 @@
+# Local development infrastructure for the AI Chatbot.
+# Phase 1: MySQL only.
+# Phase 9: backend + frontend services are added here.
+#
+# Usage (from the project root):
+#   docker compose up -d mysql
+#   docker compose ps
+#   docker compose logs -f mysql
+#   docker compose down            (keeps data volume)
+#   docker compose down -v         (removes data volume)
+
+services:
+  mysql:
+    image: mysql:8.4
+    container_name: ai-chatbot-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: ai_chatbot
+      MYSQL_USER: ${DB_USERNAME:-chatbot}
+      MYSQL_PASSWORD: ${DB_PASSWORD:-chatbot}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}
+    ports:
+      # host:container  ->  localhost:3306 reaches MySQL inside the container
+      - "3306:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+      # Runs once, on the very first start of an empty data volume.
+      # After editing the schema run: docker compose down -v ; docker compose up -d mysql
+      - ./backend/src/main/resources/db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      # Docker marks the container "healthy" only after MySQL answers pings.
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${MYSQL_ROOT_PASSWORD:-root}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+volumes:
+  mysql-data:

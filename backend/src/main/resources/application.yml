@@ -1,0 +1,60 @@
+# ============================================================
+# AI Chatbot - base configuration (all environments)
+# Every value can be overridden with an environment variable.
+# Never put real secrets in this file - see .env.example
+# ============================================================
+server:
+  port: ${SERVER_PORT:8080}
+
+spring:
+  application:
+    name: ai-chatbot
+
+  datasource:
+    url: ${DB_URL:jdbc:mysql://localhost:3306/ai_chatbot?createDatabaseIfNotExist=true&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC}
+    username: ${DB_USERNAME:chatbot}
+    password: ${DB_PASSWORD:chatbot}
+
+  jpa:
+    hibernate:
+      # The schema is owned by src/main/resources/db/schema.sql (mounted into
+      # the MySQL container in docker-compose.yml). Hibernate only validates
+      # that entities match the tables at startup and never alters them.
+      ddl-auto: ${JPA_DDL_AUTO:validate}
+    open-in-view: false
+    properties:
+      hibernate:
+        format_sql: true
+
+  jackson:
+    default-property-inclusion: non_null
+
+# Health/info endpoints used by Docker, ALB and ECS health checks later.
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      show-details: when_authorized
+
+# Application settings - bound to @ConfigurationProperties classes in later phases.
+app:
+  openai:
+    api-key: ${OPENAI_API_KEY:}
+    model: ${OPENAI_MODEL:gpt-4o-mini}
+    base-url: ${OPENAI_BASE_URL:https://api.openai.com/v1}
+    connect-timeout: ${OPENAI_CONNECT_TIMEOUT:5s}
+    read-timeout: ${OPENAI_READ_TIMEOUT:30s}
+    max-retries: ${OPENAI_MAX_RETRIES:2}
+  jwt:
+    secret: ${JWT_SECRET:}
+    expiration: ${JWT_EXPIRATION:15m}
+  cors:
+    allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:5173}
+
+logging:
+  level:
+    root: INFO
+    com.example.aichatbot: ${LOG_LEVEL_APP:DEBUG}

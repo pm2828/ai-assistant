@@ -1,0 +1,29 @@
+# ---- Secrets / local environment ----
+.env
+.env.local
+.env.*.local
+*.pem
+
+# ---- Java / Maven ----
+target/
+*.class
+*.log
+.mvn/timing.properties
+.mvn/wrapper/maven-wrapper.jar
+
+# ---- Node / React ----
+node_modules/
+dist/
+.vite/
+npm-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# ---- IDE / OS ----
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.DS_Store
+Thumbs.db
