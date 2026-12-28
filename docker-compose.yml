@@ -1,14 +1,23 @@
-# Local development infrastructure for the AI Chatbot.
-# Phase 1: MySQL only. Phase 6: adds Redis (cache + rate limits).
-# Phase 9: backend + frontend services are added here.
+# Local Docker stack for the AI Chatbot.
+# Phase 1: MySQL. Phase 6: Redis (cache + rate limits).
+# Phase 9: backend + frontend built from ./backend and ./frontend.
 #
 # Usage (from the project root):
-#   docker compose up -d mysql
-#   docker compose up -d redis
-#   docker compose ps
-#   docker compose logs -f mysql
-#   docker compose down            (keeps data volumes)
-#   docker compose down -v         (removes data volumes)
+#   docker compose up -d --build          # whole stack: mysql, redis, backend, frontend
+#   docker compose up -d mysql redis      # infra only (run backend/frontend from the IDE)
+#   docker compose ps                     # STATUS should be "healthy" for every service
+#   docker compose logs -f backend
+#   docker compose down                   # stop everything, keep data volumes
+#   docker compose down -v                # stop everything and delete data volumes
+#
+# URLs once healthy:
+#   frontend http://localhost:3000        # nginx; proxies /api/ -> backend:8080
+#   backend  http://localhost:8080        # direct (Postman / curl)
+#   mysql    localhost:3306, redis localhost:6379
+#
+# Backend settings come from the root .env (copy .env.example) through the
+# ${VAR:-default} placeholders below. DB_URL and REDIS_HOST are fixed here to
+# the compose service names - "localhost" inside a container is the container.
 
 services:
   mysql:
@@ -52,6 +61,100 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+      start_period: 5s
+
+  backend:
+    build:
+      context: ./backend
+    image: ai-chatbot-backend:local
+    container_name: ai-chatbot-backend
+    restart: unless-stopped
+    depends_on:
+      # Start only after MySQL pings and Redis answers; the app itself is
+      # fail-fast on the database (Hikari 3s timeout, ddl-auto=validate).
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      SERVER_PORT: 8080
+      # Service names on the compose network instead of localhost.
+      DB_URL: "jdbc:mysql://mysql:3306/ai_chatbot?createDatabaseIfNotExist=true&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC"
+      DB_USERNAME: ${DB_USERNAME:-chatbot}
+      DB_PASSWORD: ${DB_PASSWORD:-chatbot}
+      JPA_DDL_AUTO: ${JPA_DDL_AUTO:-validate}
+      DB_CONNECTION_TIMEOUT: ${DB_CONNECTION_TIMEOUT:-3000}
+      DB_VALIDATION_TIMEOUT: ${DB_VALIDATION_TIMEOUT:-2000}
+      DB_POOL_MAX_SIZE: ${DB_POOL_MAX_SIZE:-10}
+      DB_POOL_MIN_IDLE: ${DB_POOL_MIN_IDLE:-2}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_TIMEOUT: ${REDIS_TIMEOUT:-2s}
+      REDIS_CONNECT_TIMEOUT: ${REDIS_CONNECT_TIMEOUT:-2s}
+      CHAT_LIST_CACHE_TTL: ${CHAT_LIST_CACHE_TTL:-60s}
+      SEND_RATE_LIMIT_PER_MINUTE: ${SEND_RATE_LIMIT_PER_MINUTE:-30}
+      # OpenAI: the key is injected from the root .env at runtime, never baked
+      # into the image. Inside the container "localhost" is the container, so
+      # point OPENAI_BASE_URL at a stub on the host via host.docker.internal.
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+      OPENAI_BASE_URL: "${OPENAI_BASE_URL:-https://api.openai.com/v1}"
+      OPENAI_CONNECT_TIMEOUT: ${OPENAI_CONNECT_TIMEOUT:-5s}
+      OPENAI_READ_TIMEOUT: ${OPENAI_READ_TIMEOUT:-30s}
+      OPENAI_MAX_RETRIES: ${OPENAI_MAX_RETRIES:-2}
+      OPENAI_SYSTEM_PROMPT: "${OPENAI_SYSTEM_PROMPT:-You are a helpful assistant.}"
+      OPENAI_MAX_HISTORY_MESSAGES: ${OPENAI_MAX_HISTORY_MESSAGES:-20}
+      JWT_SECRET: "${JWT_SECRET:-}"
+      JWT_EXPIRATION: ${JWT_EXPIRATION:-15m}
+      # Only matters when a browser calls :8080 directly (the composed frontend
+      # goes through nginx on the same origin, so it needs no CORS entry).
+      CORS_ALLOWED_ORIGINS: "${CORS_ALLOWED_ORIGINS:-http://localhost:5173}"
+      AI_CB_SLIDING_WINDOW_SIZE: ${AI_CB_SLIDING_WINDOW_SIZE:-40}
+      AI_CB_MINIMUM_CALLS: ${AI_CB_MINIMUM_CALLS:-20}
+      AI_CB_FAILURE_RATE_THRESHOLD: ${AI_CB_FAILURE_RATE_THRESHOLD:-50}
+      AI_CB_WAIT_DURATION: ${AI_CB_WAIT_DURATION:-15s}
+      AI_CB_HALF_OPEN_CALLS: ${AI_CB_HALF_OPEN_CALLS:-3}
+      AI_RATE_LIMIT_PER_SECOND: ${AI_RATE_LIMIT_PER_SECOND:-10}
+      AI_RATE_LIMIT_REFRESH_PERIOD: ${AI_RATE_LIMIT_REFRESH_PERIOD:-1s}
+      AI_BULKHEAD_MAX_CONCURRENT: ${AI_BULKHEAD_MAX_CONCURRENT:-5}
+      AI_BULKHEAD_MAX_WAIT: ${AI_BULKHEAD_MAX_WAIT:-0ms}
+      IDEMPOTENCY_RETENTION: ${IDEMPOTENCY_RETENTION:-24h}
+      USAGE_ANALYTICS_SQS_ENABLED: ${USAGE_ANALYTICS_SQS_ENABLED:-false}
+      USAGE_ANALYTICS_QUEUE_URL: "${USAGE_ANALYTICS_QUEUE_URL:-}"
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      LOG_LEVEL_APP: ${LOG_LEVEL_APP:-DEBUG}
+    ports:
+      - "${BACKEND_PORT:-8080}:8080"
+    healthcheck:
+      # Liveness probe: /api/health touches no dependency, so the container is
+      # healthy as soon as Spring Boot has started. (Readiness incl. MySQL and
+      # Redis is /actuator/health, kept for ALB / ECS in Phase 10.)
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        # "/" -> the bundle calls the API same-origin (/api/...); nginx proxies
+        # it to backend:8080. Override only to call another origin directly.
+        VITE_API_BASE_URL: "${FRONTEND_API_BASE_URL:-/}"
+    image: ai-chatbot-frontend:local
+    container_name: ai-chatbot-frontend
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "${FRONTEND_PORT:-3000}:80"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
       start_period: 5s
 
 volumes:

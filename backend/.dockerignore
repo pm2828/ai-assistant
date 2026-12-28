@@ -1,0 +1,13 @@
+# Only pom.xml and src/ are needed to build the jar.
+target/
+.git/
+.gitignore
+.idea/
+.vscode/
+*.iml
+*.log
+.env
+.env.*
+README.md
+Dockerfile
+.dockerignore

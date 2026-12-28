@@ -24,13 +24,15 @@ flowchart LR
     GH --> S3
 ```
 
-Local development (from Phase 9; MySQL from Phase 1, Redis from Phase 6):
+Local development - the Docker Compose stack (from Phase 9; MySQL from Phase 1, Redis from Phase 6) and the hot-reload dev loop:
 
 ```mermaid
 flowchart LR
-    DEV[Vite dev server :5173] -->|REST /api/**| BE[Spring Boot :8080]
-    BE --> DB[(MySQL :3306<br/>Docker container)]
-    BE --> REDIS[(Redis :6379<br/>Docker container)]
+    U[Browser] -->|http://localhost:3000| FE[nginx container<br/>built React SPA]
+    FE -->|proxy /api/**| BE[Spring Boot container :8080]
+    DEV[Vite dev server :5173] -.->|direct REST /api/**| BE
+    BE --> DB[(MySQL container :3306)]
+    BE --> REDIS[(Redis container :6379)]
     BE -->|HTTPS| OAI[OpenAI Responses API]
 ```
 
@@ -44,7 +46,7 @@ flowchart LR
 | Frontend | React 19, JavaScript (JSX), Vite 7, React Router 7, Axios |
 | Reliability | Resilience4j (retry with backoff, circuit breaker, rate limiter, bulkhead), timeouts, idempotency keys, async usage analytics (SQS + DLQ) |
 | Testing | JUnit 5, Mockito, MockMvc, AssertJ, Testcontainers (MySQL 8.4 + Redis 7), Postman |
-| DevOps | Git, GitHub Actions, Docker, Docker Compose, SonarQube |
+| DevOps | Git, GitHub Actions, Docker, Docker Compose, nginx, SonarQube |
 | AWS | S3, CloudFront, ACM, Route 53, ECR, ECS Fargate, ALB, Auto Scaling, RDS MySQL, Secrets Manager, CloudWatch, VPC, IAM |
 | Optional | Kubernetes / EKS |
 
@@ -54,13 +56,15 @@ flowchart LR
 ai-assitant/
 ├── .env.example                # template for local secrets/env vars (copy to .env)
 ├── .gitignore
-├── docker-compose.yml          # local infra: MySQL + Redis (backend/frontend added in Phase 9)
+├── docker-compose.yml          # local stack: mysql, redis, backend, frontend (nginx) with health checks
 ├── README.md
 ├── PROGRESS.md                 # phase-by-phase checklist
 ├── docs/
 │   ├── interview-notes/        # per-phase interview study notes
 │   └── postman/                # Postman collection (one request per endpoint)
 ├── backend/                    # Spring Boot application
+│   ├── Dockerfile              # multi-stage Maven -> JRE 17 alpine, non-root (Phase 9)
+│   ├── .dockerignore
 │   ├── pom.xml
 │   └── src/
 │       ├── main/
@@ -88,6 +92,9 @@ ai-assitant/
 │           ├── integration/        # ChatFlowIntegrationTest (@SpringBootTest + MySQL + Redis + AI stub)
 │           └── support/            # TestInfrastructure (singleton MySQL 8.4 + Redis 7 containers)
 └── frontend/                   # React 19 + Vite 7 SPA (Phase 8)
+    ├── Dockerfile              # node:22 build -> nginx:1.27 static + /api proxy (Phase 9)
+    ├── nginx.conf              # SPA fallback, asset caching, reverse proxy to backend:8080
+    ├── .dockerignore
     ├── .env.example            # VITE_API_BASE_URL=http://localhost:8080
     ├── index.html
     ├── package.json
@@ -126,7 +133,7 @@ Request flow: `Controller -> Service -> Repository -> Entity/DB`, with `Client` 
 | JDK | 17 (Temurin recommended) | Compile/run backend |
 | Maven | 3.9+ | Build backend (or use Maven Wrapper) |
 | Node.js | 20.19+ or 22.12+ (Vite 7 requirement; Node 24 also works) | React frontend (Phase 8) |
-| Docker Desktop | latest | Local MySQL + Redis, later backend/frontend containers |
+| Docker Desktop | latest | Local stack: MySQL, Redis, backend and frontend containers |
 | Git | latest | Version control |
 | IDE | IntelliJ IDEA / VS Code | Development |
 | Postman | latest | API testing |
@@ -175,6 +182,10 @@ docker compose up -d mysql redis
 docker compose ps            # STATUS should become "healthy" after ~20-30s
 docker compose logs -f mysql # Ctrl+C to stop following logs
 ```
+
+> From Phase 9 the whole stack (backend + frontend too) runs in containers with `docker compose up -d --build` -
+> frontend on `:3000`, backend on `:8080`. Steps 2-4 below are the "infra in Docker, app from the IDE" workflow;
+> see Section 13 for the containerised one.
 
 MySQL connection (local only):
 
@@ -700,6 +711,8 @@ npm run build                    # production bundle in frontend/dist/ (used by 
 npm run preview                  # serve the built bundle on http://localhost:4173
 ```
 
+> To run the built frontend together with the backend, MySQL and Redis in containers see Section 13.
+
 > `VITE_API_BASE_URL` is **inlined into the bundle at build time** and `VITE_*` variables are public by definition - never put secrets in `frontend/.env`.
 
 ### 12.2 Routes
@@ -801,7 +814,109 @@ Browser
 - The browser run caught one real bug: `global.css` was bundled **after** `chat.css`, so `.icon-button { display: inline-flex }` overrode `.menu-button` / `.sidebar-close { display: none }` and showed the hamburger and close buttons on desktop. Fixed by importing `global.css` first in `main.jsx`; computed styles were re-verified (`none` at 1280px, visible at 390px).
 - **Interview notes:** [`docs/interview-notes/phase-8-react-frontend.md`](docs/interview-notes/phase-8-react-frontend.md) (SPA architecture, auth state machine, optimistic updates + idempotency, error handling, CSS pitfalls, Q&A).
 
-## 13. Environment variables reference
+## 13. Docker & Docker Compose (Phase 9)
+
+The whole application runs locally with one command. Two images are built from this repo - a multi-stage Spring Boot image and an nginx image serving the built React bundle - and wired to MySQL and Redis by `docker-compose.yml`.
+
+```mermaid
+flowchart LR
+    U[Browser :3000] --> F[frontend<br/>nginx :80<br/>SPA + /api proxy]
+    F -->|/api/**| B[backend<br/>Spring Boot :8080<br/>non-root uid 10001]
+    B --> M[(mysql :3306)]
+    B --> R[(redis :6379)]
+    B -->|HTTPS| O[OpenAI Responses API]
+    P[Postman / curl :8080] --> B
+```
+
+### 13.1 Run the full stack
+
+```powershell
+Copy-Item .env.example .env      # once; fill in OPENAI_API_KEY (keep defaults for the rest)
+docker compose up -d --build     # mysql, redis, backend, frontend
+docker compose ps                # wait until every service shows "healthy"
+```
+
+| URL | What |
+|-----|------|
+| `http://localhost:3000` | React app served by nginx; `/api/...` is reverse-proxied to the backend (same origin, no CORS) |
+| `http://localhost:8080` | Backend directly (Postman / curl) - `/api/health`, `/actuator/health` |
+| `localhost:3306` / `localhost:6379` | MySQL / Redis (host ports from Section 5) |
+
+```powershell
+docker compose logs -f backend   # follow one service
+docker compose down              # stop everything, keep the data volumes
+docker compose down -v           # stop everything and delete the data volumes
+```
+
+Running only the infra in Docker and the apps from the IDE (Sections 5 and 12: `docker compose up -d mysql redis`, `mvn spring-boot:run`, `npm run dev`) still works exactly as before.
+
+### 13.2 Images
+
+| Image | Build stage | Runtime stage | Size |
+|-------|-------------|---------------|------|
+| `ai-chatbot-backend:local` (`backend/Dockerfile`) | `maven:3.9-eclipse-temurin-17` - `pom.xml` copied first, `mvn -B -q dependency:go-offline` (cached dependency layer), then `src/` + `mvn -B -q -Dmaven.test.skip=true package` | `eclipse-temurin:17-jre-alpine`, group/user `app` (uid 10001), `--chown` jar at `/app/app.jar`, `USER app`, `ENTRYPOINT java -XX:MaxRAMPercentage=75.0 -jar /app/app.jar` | 417 MB |
+| `ai-chatbot-frontend:local` (`frontend/Dockerfile`) | `node:22-alpine` - `npm ci --no-audit --no-fund` (cached layer), `COPY . .`, `npm run build` with build arg `VITE_API_BASE_URL=/` | `nginx:1.27-alpine` - `nginx.conf` + `dist/` only | 74 MB |
+
+Why the details matter:
+
+- **Layer caching:** manifests (`pom.xml`, `package.json` + lockfile) are copied before the sources, so code changes rebuild in seconds without re-downloading dependencies.
+- **Tests are not run inside the image build** (`-Dmaven.test.skip=true`): they need Testcontainers/Docker; CI runs them (Phase 11).
+- **Non-root backend:** the container process runs as `uid=10001(app)` (`docker exec ai-chatbot-backend id`); the jar is the only file the user owns.
+- **JVM memory:** `-XX:MaxRAMPercentage=75.0` sizes the heap from the container memory limit instead of a hard-coded `-Xmx` - relevant on ECS Fargate (Phase 10).
+- **No secrets in images:** `OPENAI_API_KEY` and `JWT_SECRET` are injected at runtime by Compose; `docker inspect` of both images shows no application secrets, and `.dockerignore` keeps `.env*`, `target/`, `node_modules/`, `dist/` out of the build context.
+- **Static serving:** the frontend image is the Vite `dist/` folder plus nginx - no Node.js at runtime.
+
+### 13.3 nginx in the frontend container
+
+`frontend/nginx.conf` (copied to `/etc/nginx/conf.d/default.conf`):
+
+- **SPA fallback:** `try_files $uri $uri/ /index.html` - deep links such as `/chats/42` return `index.html` (200) and React Router takes over. `index.html` is sent with `Cache-Control: no-cache` so a new deploy is picked up immediately.
+- **Hashed assets:** `/assets/*` (content-hashed by Vite) is cached for a year with `immutable`; gzip shrinks the 361 kB JS bundle to ~136 kB.
+- **Reverse proxy:** `/api/` -> `http://backend:8080` with `proxy_read_timeout 90s` (a send can wait on the provider: 30s read timeout + retries).
+- **Service discovery:** `resolver 127.0.0.11 valid=10s` (Docker's embedded DNS) plus a variable `proxy_pass` - nginx re-resolves `backend` per request instead of caching the IP at startup, so a recreated backend container needs no nginx restart. When the backend is down, `/api/` answers `502` while the SPA and `/healthz` keep working.
+- **`Host` header:** `proxy_set_header Host $http_host` - the client's `Host: localhost:3000` is forwarded with its port. With `$host` (port stripped) Spring sees `http://localhost/...` while the browser sends `Origin: http://localhost:3000` and rejects the same-origin POST with `403 Invalid CORS request` (only `:5173` is in `CORS_ALLOWED_ORIGINS`).
+- **Security headers:** `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` on static responses. `/api/` responses rely on Spring Security's own headers; a location with its own `add_header` (`Cache-Control: no-store`) does not inherit the server-level ones, so they are not duplicated.
+- **Health endpoint:** `GET /healthz` -> `200 ok` (used by the Compose health check).
+
+### 13.4 Compose services, health checks and startup order
+
+```mermaid
+flowchart LR
+    M[mysql<br/>mysqladmin ping<br/>start_period 30s] -->|service_healthy| B[backend<br/>wget /api/health<br/>start_period 30s]
+    R[redis<br/>redis-cli ping] -->|service_healthy| B
+    B -->|service_healthy| F[frontend<br/>wget /healthz]
+```
+
+| Service | Image / build | Host port | Health check | Notes |
+|---------|---------------|-----------|--------------|-------|
+| `mysql` | `mysql:8.4` | `3306` | `mysqladmin ping` | Volume `mysql-data`; `db/schema.sql` mounted into `/docker-entrypoint-initdb.d/` (first start only) |
+| `redis` | `redis:7-alpine` | `6379` | `redis-cli ping` | AOF persistence, volume `redis-data`; cache and rate limit degrade gracefully when it is down |
+| `backend` | build `./backend` -> `ai-chatbot-backend:local` | `${BACKEND_PORT:-8080}` | `wget -q -O /dev/null http://127.0.0.1:8080/api/health` (liveness) | Starts only after MySQL and Redis are healthy. `/api/health` touches no dependency; `/actuator/health` remains the readiness endpoint for ALB/ECS (Phase 10) |
+| `frontend` | build `./frontend` -> `ai-chatbot-frontend:local` | `${FRONTEND_PORT:-3000}` | `wget -q -O /dev/null http://127.0.0.1/healthz` | Starts only after the backend is healthy |
+
+All services use `restart: unless-stopped` and reach each other over the default Compose network by service name (`mysql`, `redis`, `backend`).
+
+### 13.5 Configuration in Compose
+
+- `docker-compose.yml` passes every backend setting from the root `.env` with a default (`${OPENAI_MODEL:-gpt-4o-mini}`, ...), mirroring Section 14. `DB_URL` and `REDIS_HOST` are **fixed in the compose file** to `mysql` and `redis`: inside a container `localhost` is the container itself, not the host.
+- `.env` is read by Compose for interpolation only; it is never copied into an image.
+- Frontend build arg `FRONTEND_API_BASE_URL` (default `/`) controls the API base URL inlined into the bundle. `/` means same-origin; set it to e.g. `http://localhost:8080` only if the browser should call the backend directly (then add `http://localhost:3000` to `CORS_ALLOWED_ORIGINS`).
+- Extra host ports: `BACKEND_PORT` and `FRONTEND_PORT` in `.env` (defaults `8080` and `3000`).
+
+### 13.6 Verification (local)
+
+- `docker compose config` valid; `docker compose build backend frontend` builds both images; `docker compose up -d` -> all four services `healthy`.
+- Non-root: `docker inspect ai-chatbot-backend:local --format '{{.Config.User}}'` -> `app`; `docker exec ai-chatbot-backend id` -> `uid=10001(app)`; image env holds no application secrets.
+- Static via nginx: `/` 200 (`no-cache`, `X-Frame-Options: DENY`, `nosniff`, `no-referrer`), `/chats/42` 200 (SPA fallback), hashed JS 200 (`immutable`, gzip 361 kB -> 136 kB), `/assets/nope.js` 404, `/healthz` 200.
+- API through the proxy (`http://localhost:3000/api`): 401 without a token, register 201 -> login -> `/api/auth/me` -> create chat -> send -> reply from a local Responses API stub on the host (`host.docker.internal:18080`, shell env `OPENAI_API_KEY=test-key` overrides `.env`) -> replay with the same `Idempotency-Key` returns the same assistant message id -> chat detail 2 messages -> delete 204.
+- Browser (Playwright) against `http://localhost:3000`: redirect to `/login`, register + auto-login, new chat, send, assistant reply, reload keeps the session and all 4 messages; every request same-origin (`/api/...`); no console errors.
+- Failure isolation: with the backend stopped the SPA and `/healthz` still return 200, `/api/health` returns 502, the frontend container stays healthy; after starting the backend the proxy answers 200 again without reloading nginx.
+- Two bugs were found by this verification and fixed: `Host: $host` dropped the port (Spring 403 `Invalid CORS request` on same-origin POSTs) -> `$http_host`; duplicated security headers on `/api/` responses -> `add_header Cache-Control "no-store"` in `location /api/`.
+- Not re-tested: initialising a brand-new `mysql-data` volume (the local volume holds data from earlier phases); the init script was verified in Phase 2.
+
+**Interview notes:** [`docs/interview-notes/phase-9-docker-compose.md`](docs/interview-notes/phase-9-docker-compose.md) (multi-stage builds, layer caching, non-root containers, reverse proxy vs CORS, nginx DNS re-resolution, health checks, Q&A).
+
+## 14. Environment variables reference
 
 | Variable | Default | Used from |
 |----------|---------|-----------|
@@ -820,7 +935,7 @@ Browser
 | `JWT_SECRET` | *(empty -> ephemeral dev key)* | Phase 3 |
 | `JWT_EXPIRATION` | `15m` | Phase 3 |
 | `CORS_ALLOWED_ORIGINS` | `http://localhost:5173` | Phase 3 |
-| `VITE_API_BASE_URL` | `http://localhost:8080` | Phase 8 (frontend `frontend/.env`; inlined into the bundle at build time) |
+| `VITE_API_BASE_URL` | `http://localhost:8080` | Phase 8 (frontend `frontend/.env`; inlined into the bundle at build time; the Docker build passes `/`) |
 | `REDIS_HOST` / `REDIS_PORT` | `localhost` / `6379` | Phase 6 |
 | `REDIS_TIMEOUT` / `REDIS_CONNECT_TIMEOUT` | `2s` / `2s` | Phase 6 |
 | `CHAT_LIST_CACHE_TTL` | `60s` | Phase 6 |
@@ -834,10 +949,12 @@ Browser
 | `IDEMPOTENCY_RETENTION` / `IDEMPOTENCY_CLEANUP_CRON` | `24h` / `0 0 3 * * *` | Phase 6 |
 | `USAGE_ANALYTICS_SQS_ENABLED` | `false` | Phase 6 |
 | `USAGE_ANALYTICS_QUEUE_URL` / `AWS_REGION` | *(empty)* / `us-east-1` | Phase 6 |
+| `BACKEND_PORT` / `FRONTEND_PORT` | `8080` / `3000` | Phase 9 (host ports of the Compose app containers) |
+| `FRONTEND_API_BASE_URL` | `/` | Phase 9 (build arg for `frontend/Dockerfile`; `/` = same-origin through nginx) |
 
 **Secret rules:** never commit `.env`, never put `OPENAI_API_KEY` in React code, Docker images, `application.yml` or GitHub logs. On AWS the values come from Secrets Manager.
 
-## 14. Phase plan
+## 15. Phase plan
 
 See [PROGRESS.md](PROGRESS.md) for the checklist. Phases:
 

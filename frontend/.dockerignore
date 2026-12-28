@@ -1,0 +1,14 @@
+# Only what `npm run build` needs (nginx.conf is kept: it is copied in stage 2).
+node_modules/
+dist/
+.git/
+.gitignore
+.idea/
+.vscode/
+*.log
+# Never bake local env files into the image; VITE_API_BASE_URL is a build arg.
+.env
+.env.*
+README.md
+Dockerfile
+.dockerignore

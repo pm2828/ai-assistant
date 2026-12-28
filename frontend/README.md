@@ -6,7 +6,7 @@ Single-page React app for the AI Chatbot. It talks only to the Spring Boot REST 
 - **Stack:** React 19, Vite 7, React Router 7, Axios. Plain CSS (design tokens in
   `src/styles/global.css`), inline SVG icons (`src/components/Icons.jsx`), no CSS
   framework and no icon library.
-- **Docs:** main [README](../README.md) Section 12 and
+- **Docs:** main [README](../README.md) Section 12 (frontend) and Section 13 (Docker), and
   [interview notes](../docs/interview-notes/phase-8-react-frontend.md).
 
 ## Prerequisites
@@ -30,6 +30,29 @@ npm run dev                      # http://localhost:5173
 | `npm run build` | Production build into `dist/` (JS ~361 kB / 117 kB gzip, CSS ~21 kB) |
 | `npm run preview` | Serves the built bundle on `:4173` |
 
+## Docker
+
+`Dockerfile` builds the bundle with Node 22 and serves it from `nginx:1.27-alpine`
+(`nginx.conf`): SPA fallback, immutable caching for `/assets/`, gzip, `/healthz`, and
+`/api/` reverse-proxied to `http://backend:8080` on the Compose network.
+
+```powershell
+# From the repo root: builds backend + frontend and starts the whole stack
+docker compose up -d --build      # frontend on http://localhost:3000
+
+# Frontend image alone (expects a backend reachable as "backend" on a Docker network)
+docker build -t ai-chatbot-frontend:local .
+```
+
+- `VITE_API_BASE_URL` defaults to `/` in the image, so the bundle calls the API
+  same-origin (`/api/...`) and nginx proxies it - no CORS involved. Override with
+  `docker build --build-arg VITE_API_BASE_URL=http://localhost:8080 -t ... .` to call a
+  backend directly (then allow `http://localhost:3000` in `CORS_ALLOWED_ORIGINS`).
+- `proxy_set_header Host $http_host` keeps the browser's port; with `$host` Spring sees
+  the proxied same-origin POST as cross-origin and answers `403 Invalid CORS request`.
+- `.dockerignore` keeps `node_modules/`, `dist/` and `.env*` out of the image (the env
+  file is never copied; the API base URL is the build arg).
+
 ## Environment
 
 | Variable | Default | Notes |
@@ -43,6 +66,9 @@ already set in `CORS_ALLOWED_ORIGINS`) and expose `Retry-After`.
 
 ```
 frontend/
+├── Dockerfile              # node:22 build -> nginx:1.27 static + /api proxy
+├── nginx.conf              # SPA fallback, asset cache, reverse proxy to backend:8080
+├── .dockerignore
 ├── .env.example            # VITE_API_BASE_URL=http://localhost:8080
 ├── index.html
 ├── package.json
@@ -153,6 +179,11 @@ OpenAI Responses API stub:
 - delete chat with inline confirmation -> welcome panel
 - mobile 390x844 off-canvas sidebar
 - logout -> wrong-password banner -> re-login with chats restored
+
+In the Docker Compose stack (main README Section 13) the same flows were re-checked in a
+browser against `http://localhost:3000` (nginx serving the built bundle, `/api` proxied
+to the backend container, stub OpenAI provider): register -> new chat -> send -> reply ->
+reload keeps all 4 messages, with no console errors and only same-origin requests.
 
 There are no automated frontend unit/E2E tests in this phase (verification was manual +
 browser-driven); adding Vitest + Playwright is a natural follow-up.
