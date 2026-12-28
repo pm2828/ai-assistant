@@ -22,18 +22,23 @@ Update this file at the end of every phase.
 - [x] Verified: schema initialised in MySQL 8.4, Hibernate validation passes on startup
 
 ## Phase 3 - Security & authentication (Sections 4, 7)
-- [ ] `SecurityConfig`, `JwtService`, `JwtAuthenticationFilter`
-- [ ] `POST /api/auth/register`, `POST /api/auth/login`
-- [ ] BCrypt password hashing, role-based authorization
-- [ ] Interview notes: authN vs authZ, complete JWT flow
+- [x] `SecurityConfig`, `JwtService`, `JwtAuthenticationFilter` (+ `AppUserPrincipal`, `AppUserDetailsService`, JSON 401/403 handlers, CORS)
+- [x] `POST /api/auth/register`, `POST /api/auth/login` (+ `GET /api/auth/me`, `GET /api/admin/ping` role check)
+- [x] BCrypt password hashing, role-based authorization (`@PreAuthorize("hasRole('ADMIN')")`)
+- [x] Interview notes: authN vs authZ, complete JWT flow - `docs/interview-notes/phase-3-security-jwt.md`
+- [x] Verified: register 201 / duplicate 409 / validation 400 / login 200 / bad credentials 401 / invalid token 401 / USER->admin 403, ADMIN->admin 200
 
 ## Phase 4 - Chat & message APIs (Sections 3, 4)
-- [ ] `POST /api/chats`, `GET /api/chats`, `GET /api/chats/{chatId}`
-- [ ] `POST /api/chats/{chatId}/messages`, `DELETE /api/chats/{chatId}`
-- [ ] `GET /api/health`
-- [ ] DTOs, mappers, validation, `GlobalExceptionHandler`
-- [ ] User-specific ownership checks (one user cannot read another user's chats)
-- [ ] Postman examples for every endpoint
+- [x] `POST /api/chats`, `GET /api/chats`, `GET /api/chats/{chatId}`
+- [x] `POST /api/chats/{chatId}/messages`, `DELETE /api/chats/{chatId}`
+- [x] `GET /api/health`
+- [x] DTOs, mappers, validation, `GlobalExceptionHandler`
+      (added `PageResponse`, `BadRequestException`; handler now maps type-mismatch/missing-param -> 400, unsupported media type -> 415, not acceptable -> 406)
+- [x] User-specific ownership checks (one user cannot read another user's chats)
+      (all lookups via `findByIdAndOwner_Id` / `findByOwner_Id`; foreign chat returns 404 "Chat not found")
+- [x] Postman examples for every endpoint - `docs/postman/ai-chatbot.postman_collection.json`
+- [x] Interview notes - `docs/interview-notes/phase-4-chat-message-apis.md`
+- [x] Verified: 47 checks pass (create/list/get/message/delete, pagination, validation, 415, chat ordering after touch, ownership isolation, DB cascade delete)
 
 ## Phase 5 - OpenAI integration (Section 5)
 - [ ] `OpenAIConfig` (`@ConfigurationProperties`), `OpenAIClient` (Responses API)
@@ -60,7 +65,7 @@ Update this file at the end of every phase.
 - [ ] Vite + React scaffold in `frontend/`
 - [ ] Register, login, dashboard, sidebar, new chat, messages, loading/error states
 - [ ] Axios instance with JWT interceptor, `VITE_API_BASE_URL`
-- [ ] CORS configured for `http://localhost:5173`
+- [x] CORS configured for `http://localhost:5173` (done and verified in Phase 3)
 
 ## Phase 9 - Docker & Compose (Section 9)
 - [ ] Backend Dockerfile (multi-stage, non-root)

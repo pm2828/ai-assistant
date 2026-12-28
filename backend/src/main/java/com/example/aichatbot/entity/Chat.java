@@ -103,4 +103,13 @@ public class Chat {
         messages.add(message);
         message.setChat(this);
     }
+
+    /**
+     * Marks the chat as recently active so it moves to the top of the owner's
+     * sidebar after a new message. Changing {@code updatedAt} makes the managed
+     * entity dirty; Hibernate's {@code @UpdateTimestamp} then writes the UPDATE.
+     */
+    public void touch() {
+        this.updatedAt = LocalDateTime.now();
+    }
 }

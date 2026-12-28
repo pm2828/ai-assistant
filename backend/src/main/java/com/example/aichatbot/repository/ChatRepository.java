@@ -16,8 +16,11 @@ import java.util.Optional;
  */
 public interface ChatRepository extends JpaRepository<Chat, Long> {
 
-    /** Sidebar listing: the user's chats, most recently active first. */
-    Page<Chat> findByOwner_IdOrderByUpdatedAtDesc(Long ownerId, Pageable pageable);
+    /**
+     * Sidebar listing: the user's chats. The service passes a {@code Pageable} sorted
+     * by {@code updatedAt DESC, id DESC} so the sort matches the composite index.
+     */
+    Page<Chat> findByOwner_Id(Long ownerId, Pageable pageable);
 
     Optional<Chat> findByIdAndOwner_Id(Long id, Long ownerId);
 

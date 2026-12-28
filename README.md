@@ -57,7 +57,8 @@ ai-assitant/
 ├── README.md
 ├── PROGRESS.md                 # phase-by-phase checklist
 ├── docs/
-│   └── interview-notes/        # per-phase interview study notes
+│   ├── interview-notes/        # per-phase interview study notes
+│   └── postman/                # Postman collection (one request per endpoint)
 ├── backend/                    # Spring Boot application
 │   ├── pom.xml
 │   └── src/main/
@@ -185,10 +186,15 @@ Docker does not pass the root `.env` to `mvn spring-boot:run`, so set the variab
 $env:DB_URL="jdbc:mysql://localhost:3306/ai_chatbot?createDatabaseIfNotExist=true&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC"
 $env:DB_USERNAME="chatbot"
 $env:DB_PASSWORD="chatbot"
+# optional but recommended: keep JWT tokens valid across restarts
+$env:JWT_SECRET=[Convert]::ToBase64String((1..48 | ForEach-Object { Get-Random -Max 256 }))
 
 cd backend
 mvn spring-boot:run
 ```
+
+> If `JWT_SECRET` is not set, the backend logs a warning and uses a random ephemeral key;
+> existing tokens then become invalid on every restart.
 
 Compile only / package:
 
@@ -212,7 +218,7 @@ In a second terminal:
 curl.exe -i http://localhost:8080/actuator/health
 ```
 
-Expected: **`HTTP/1.1 200`** with body `{"status":"UP"}` (verified on Spring Boot 3.5.16: the security default permits the health endpoint; other endpoints stay protected until `SecurityConfig` in Phase 3).
+Expected: **`HTTP/1.1 200`** with body `{"status":"UP"}`. `/actuator/health`, `/actuator/info` and `/api/health` are public; every other endpoint except `/api/auth/register` and `/api/auth/login` requires a JWT (Phase 3).
 
 Also check the startup logs for:
 
@@ -221,12 +227,8 @@ Started AiChatbotApplication in ... seconds
 Tomcat started on port 8080 (http)
 ```
 
-To call the endpoint with the auto-generated password from the logs (`Using generated security password: ...`):
-
-```powershell
-curl.exe -u user:<generated-password> http://localhost:8080/actuator/health
-# {"status":"UP"}
-```
+> From Phase 3 there is no auto-generated Spring Security password any more: authentication
+> goes through the `users` table and JWT (`/api/auth/register` and `/api/auth/login`).
 
 ### Step 5 - Stop everything
 
@@ -275,7 +277,122 @@ mvn -q -DskipTests compile
 mvn spring-boot:run                     # logs: Started AiChatbotApplication; no validation errors
 ```
 
-## 7. Environment variables reference
+## 7. Security & authentication (Phase 3)
+
+Spring Security with stateless JWT (HS256, jjwt 0.12.6) and BCrypt password hashing.
+
+| Endpoint | Auth | Description |
+|----------|------|-------------|
+| `POST /api/auth/register` | public | Create account (`username`, `email`, `password`) -> `201` `UserResponse`; duplicate username/email -> `409`; invalid input -> `400` with `fieldErrors` |
+| `POST /api/auth/login` | public | Body `{ "usernameOrEmail": "...", "password": "..." }` -> `200` `{ accessToken, tokenType: "Bearer", expiresIn, user }`; bad credentials -> `401` |
+| `GET /api/auth/me` | Bearer token | Current user's profile; used by clients to check whether a stored token is still valid |
+| `GET /api/admin/ping` | Bearer token, role `ADMIN` | Role-authorization demo: `USER` -> `403`, `ADMIN` -> `200` |
+| `GET /actuator/health` | public | `{"status":"UP"}` |
+
+Key files:
+
+| Concern | Files |
+|---------|-------|
+| Filter chain, CORS, `PasswordEncoder`, `AuthenticationManager` | `security/SecurityConfig.java`, `config/CorsProperties.java` |
+| JWT create/verify | `security/JwtService.java`, `config/JwtProperties.java` |
+| Per-request JWT authentication | `security/JwtAuthenticationFilter.java`, `security/AppUserDetailsService.java`, `security/AppUserPrincipal.java` |
+| JSON 401/403 responses | `security/RestAuthenticationEntryPoint.java`, `security/RestAccessDeniedHandler.java` |
+| Auth use cases / endpoints | `service/AuthService.java`, `controller/AuthController.java`, `controller/AdminController.java` |
+| DTOs / mapping / errors | `dto/RegisterRequest.java`, `dto/LoginRequest.java`, `dto/AuthResponse.java`, `dto/UserResponse.java`, `mapper/UserMapper.java`, `exception/*` |
+
+How it works:
+
+- Passwords are stored only as BCrypt hashes (`password_hash`, `$2a$10$...`).
+- Login authenticates via `AuthenticationManager` (`AppUserDetailsService` accepts username or email), then issues a signed JWT with claims `sub=username`, `uid`, `role`, `iss=ai-chatbot`, `iat`, `exp` (default 15m).
+- `JwtAuthenticationFilter` verifies signature/issuer/expiry, reloads the user from MySQL (so deleted users and role changes apply immediately), and sets the `SecurityContext`.
+- Public paths: `/api/auth/register`, `/api/auth/login`, `/actuator/health`, `/actuator/info`, `OPTIONS /**`. Everything else needs `Authorization: Bearer <token>`. Method security (`@EnableMethodSecurity`) enables `@PreAuthorize`.
+- Missing/invalid token -> `401`; authenticated but insufficient role -> `403`, both in the same JSON error shape as other errors.
+- Interview notes: [`docs/interview-notes/phase-3-security-jwt.md`](docs/interview-notes/phase-3-security-jwt.md) (authN vs authZ, complete JWT flow, token hardening).
+
+Try it (PowerShell, backend running):
+
+```powershell
+$base = "http://localhost:8080"
+
+# 1. Register
+$body = @{ username = "alice"; email = "alice@example.com"; password = "Password123!" } | ConvertTo-Json
+Invoke-RestMethod -Uri "$base/api/auth/register" -Method Post -ContentType "application/json" -Body $body
+
+# 2. Login and keep the token
+$login = Invoke-RestMethod -Uri "$base/api/auth/login" -Method Post -ContentType "application/json" `
+  -Body (@{ usernameOrEmail = "alice"; password = "Password123!" } | ConvertTo-Json)
+$token = $login.accessToken
+
+# 3. Call protected endpoints
+Invoke-RestMethod -Uri "$base/api/auth/me" -Headers @{ Authorization = "Bearer $token" }
+Invoke-RestMethod -Uri "$base/api/admin/ping" -Headers @{ Authorization = "Bearer $token" }  # 403 for a normal USER
+```
+
+Make a user an `ADMIN` locally (role changes apply on the next request, even with an existing token):
+
+```powershell
+docker exec -e MYSQL_PWD=chatbot ai-chatbot-mysql mysql -uchatbot -D ai_chatbot -e "UPDATE users SET role='ADMIN' WHERE username='alice';"
+```
+
+## 8. Chat & message APIs (Phase 4)
+
+All `/api/chats/**` endpoints require `Authorization: Bearer <token>`. The authenticated user id comes
+from the JWT principal (`AppUserPrincipal`) - never from the request body or query string.
+
+| Endpoint | Auth | Description |
+|----------|------|-------------|
+| `GET /api/health` | public | Lightweight liveness probe -> `200` `{ status: "UP", service: "ai-chatbot", timestamp }` |
+| `POST /api/chats` | Bearer | Optional body `{ "title": "..." }` (max 255). Missing/blank title -> `"New chat"`. -> `201` `ChatResponse` `{ id, title, createdAt, updatedAt }` |
+| `GET /api/chats?page=1&size=20` | Bearer | Current user's chats, most recently active first. `page` is 1-based, `size` 1-100 -> `200` `{ content, page, size, totalElements, totalPages, last }` |
+| `GET /api/chats/{chatId}` | Bearer | Chat metadata + all messages chronologically -> `200` `ChatDetailResponse` `{ ..., messages: [MessageResponse] }`; unknown or foreign chat -> `404` |
+| `POST /api/chats/{chatId}/messages` | Bearer | Body `{ "content": "..." }` (required, max 4000). Appends a `USER` message, bumps chat `updated_at` -> `201` `MessageResponse`. AI reply arrives in Phase 5 |
+| `DELETE /api/chats/{chatId}` | Bearer | Deletes the chat and (by cascade) its messages -> `204`; unknown or foreign chat -> `404` |
+
+Key files:
+
+| Concern | Files |
+|---------|-------|
+| Endpoints | `controller/ChatController.java`, `controller/HealthController.java` |
+| Use cases, ownership, pagination | `service/ChatService.java` |
+| DTOs | `dto/CreateChatRequest.java`, `dto/ChatResponse.java`, `dto/ChatDetailResponse.java`, `dto/SendMessageRequest.java`, `dto/MessageResponse.java`, `dto/PageResponse.java`, `dto/HealthResponse.java` |
+| Mapping | `mapper/ChatMapper.java`, `mapper/MessageMapper.java` |
+| Errors | `exception/BadRequestException.java`, `exception/GlobalExceptionHandler.java` |
+
+Behavior highlights:
+
+- **Ownership (IDOR protection):** every single-chat operation goes through `ChatRepository.findByIdAndOwner_Id(chatId, userId)`. Another user's chat id returns the same `404 "Chat not found"` as a non-existent id (no existence leak). Lists are scoped by `findByOwner_Id`.
+- **Sidebar ordering:** sorted by `updatedAt DESC, id DESC` (matches index `idx_chats_user_updated_at`). Sending a message calls `Chat.touch()`, so the chat jumps to the top.
+- **Pagination:** API `page` is 1-based and converted to Spring's 0-based `PageRequest`; `page < 1`, `size < 1` or `size > 100` -> `400`. The response uses our own `PageResponse` record, not Spring's `PageImpl` JSON.
+- **Cascade delete:** removing a chat deletes its messages through JPA `cascade = ALL, orphanRemoval = true` and the DB `ON DELETE CASCADE` constraint.
+- **Validation & errors:** Bean Validation on DTOs -> `400` with `fieldErrors`; malformed JSON -> `400`; wrong `Content-Type` -> `415`; non-numeric path/query params -> `400`; all errors share the `ErrorResponse` JSON shape.
+- **Postman:** [`docs/postman/ai-chatbot.postman_collection.json`](docs/postman/ai-chatbot.postman_collection.json) has one request per endpoint (plus error examples). Run `Auth / Login` first - it stores `{{token}}`; `Chats / Create chat` stores `{{chatId}}`.
+- **Interview notes:** [`docs/interview-notes/phase-4-chat-message-apis.md`](docs/interview-notes/phase-4-chat-message-apis.md) (ownership/IDOR, pagination, dirty checking, cascade, error contract).
+
+Try it (PowerShell, backend running, `alice` registered as in Section 7):
+
+```powershell
+$base = "http://localhost:8080"
+$headers = @{ Authorization = "Bearer $token" }   # $token from Section 7 login
+
+# 1. Create a chat
+$chat = Invoke-RestMethod -Uri "$base/api/chats" -Method Post -Headers $headers -ContentType "application/json" `
+  -Body (@{ title = "Trip planning" } | ConvertTo-Json)
+
+# 2. Send a message, read the chat back, list chats
+Invoke-RestMethod -Uri "$base/api/chats/$($chat.id)/messages" -Method Post -Headers $headers -ContentType "application/json" `
+  -Body (@{ content = "Plan a 3-day trip to Kyoto" } | ConvertTo-Json)
+Invoke-RestMethod -Uri "$base/api/chats/$($chat.id)" -Headers $headers
+Invoke-RestMethod -Uri "$base/api/chats?page=1&size=20" -Headers $headers
+
+# 3. Delete the chat (204 No Content)
+Invoke-RestMethod -Uri "$base/api/chats/$($chat.id)" -Method Delete -Headers $headers
+```
+
+> `POST /api/chats` works with no body via `curl.exe -X POST -H "Authorization: Bearer $token" http://localhost:8080/api/chats`,
+> or send `{}` as JSON. A body-less `Invoke-WebRequest` in PowerShell 5.1 sends `Content-Type: application/x-www-form-urlencoded`
+> and gets `415` - use `-ContentType "application/json" -Body "{}"` instead.
+
+## 9. Environment variables reference
 
 | Variable | Default | Used from |
 |----------|---------|-----------|
@@ -289,13 +406,13 @@ mvn spring-boot:run                     # logs: Started AiChatbotApplication; no
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Phase 5 |
 | `OPENAI_CONNECT_TIMEOUT` / `OPENAI_READ_TIMEOUT` | `5s` / `30s` | Phase 5 |
 | `OPENAI_MAX_RETRIES` | `2` | Phase 5 |
-| `JWT_SECRET` | *(empty)* | Phase 7 |
-| `JWT_EXPIRATION` | `15m` | Phase 7 |
-| `CORS_ALLOWED_ORIGINS` | `http://localhost:5173` | Phase 8 |
+| `JWT_SECRET` | *(empty -> ephemeral dev key)* | Phase 3 |
+| `JWT_EXPIRATION` | `15m` | Phase 3 |
+| `CORS_ALLOWED_ORIGINS` | `http://localhost:5173` | Phase 3 |
 
 **Secret rules:** never commit `.env`, never put `OPENAI_API_KEY` in React code, Docker images, `application.yml` or GitHub logs. On AWS the values come from Secrets Manager.
 
-## 8. Phase plan
+## 10. Phase plan
 
 See [PROGRESS.md](PROGRESS.md) for the checklist. Phases:
 
