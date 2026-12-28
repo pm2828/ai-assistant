@@ -47,6 +47,14 @@ api_domain          = ""
 acm_certificate_arn = ""
 route53_zone_id     = ""
 
+# ---- CI/CD: GitHub Actions OIDC (Phase 11) ----
+# The CD workflow assumes this role via OIDC (GitHub secret AWS_ROLE_ARN).
+# If the AWS account already has the GitHub OIDC provider, import it or set
+# enable_github_oidc = false and manage the role yourself.
+enable_github_oidc = true
+github_repository  = "pm2828/ai-assistant"
+github_branch      = "main"
+
 # ---- Ops ----
 cloudfront_price_class        = "PriceClass_100"
 log_retention_days            = 14

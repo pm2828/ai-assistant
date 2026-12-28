@@ -1,4 +1,4 @@
-# AWS infrastructure - Terraform (Phase 10)
+# AWS infrastructure - Terraform (Phase 10) + GitHub OIDC (Phase 11)
 
 Infrastructure as code for the production AWS architecture:
 
@@ -7,9 +7,12 @@ Infrastructure as code for the production AWS architecture:
 - **Compute**: ECR + ECS Fargate service behind an ALB (CloudFront-only), Application Auto Scaling
 - **Frontend**: private S3 bucket + CloudFront (OAC, SPA rewrite function, `/api/*` proxy to the ALB), optional ACM + Route 53
 - **Platform**: Secrets Manager, CloudWatch Logs + alarms + SNS, SQS usage queue + DLQ, AWS Budgets alert
+- **CI/CD access**: GitHub OIDC provider + least-privilege deploy role for GitHub Actions (Phase 11)
 
 The full architecture, cost breakdown, deploy runbook, budget alerts and cleanup
-steps are in [`docs/aws/README.md`](../../docs/aws/README.md).
+steps are in [`docs/aws/README.md`](../../docs/aws/README.md). The CI/CD workflows,
+GitHub setup and pipeline troubleshooting guide are in
+[`docs/cicd/README.md`](../../docs/cicd/README.md).
 
 ## Files
 
@@ -26,6 +29,7 @@ steps are in [`docs/aws/README.md`](../../docs/aws/README.md).
 | `sqs.tf` | Usage analytics queue + DLQ |
 | `ecr.tf` | Backend image repository (scan on push, lifecycle keep 10) |
 | `iam.tf` | ECS execution role (ECR/logs/secrets) + task role (SQS SendMessage) |
+| `cicd.tf` | GitHub OIDC provider + deploy role for GitHub Actions (`enable_github_oidc`, Phase 11) |
 | `storage.tf` | Frontend S3 bucket (private, OAC policy) + ALB access-log bucket |
 | `cloudfront.tf` | Distribution, OAC, SPA rewrite function, optional Route 53 records |
 | `alb.tf` | ALB, target group (`/actuator/health`), listeners, origin-verify rule |
@@ -33,7 +37,7 @@ steps are in [`docs/aws/README.md`](../../docs/aws/README.md).
 | `db_init.tf` | One-off Fargate task definition that applies `backend/.../schema.sql` |
 | `monitoring.tf` | CloudWatch log groups, alarms, SNS email subscription |
 | `budget.tf` | Monthly AWS Budgets cost budget with email alerts |
-| `outputs.tf` | URLs, bucket/repo/cluster names, `db_bootstrap_command`, ... |
+| `outputs.tf` | URLs, bucket/repo/cluster names, `db_bootstrap_command`, `github_actions_role_arn`, ... |
 | `backend.tf.example` | Optional S3 + DynamoDB remote state |
 
 ## Quick validation (no AWS account needed)
@@ -59,3 +63,9 @@ See the step-by-step runbook in [`docs/aws/README.md`](../../docs/aws/README.md)
 `terraform apply` -> push the backend image to ECR -> store the OpenAI key in
 Secrets Manager -> run the `db-init` task -> wait for ECS steady state -> build
 and upload the SPA to S3 -> invalidate CloudFront.
+
+Once the stack exists and the `github_actions_role_arn` output is configured in
+GitHub, the Phase 11 CD workflow (`.github/workflows/deploy.yml`) automates the
+image push, ECS redeploy, S3 sync and CloudFront invalidation via OIDC - no
+static AWS keys. If the account already has GitHub's OIDC provider, import it
+or set `enable_github_oidc = false` (see `docs/cicd/README.md` section 2).

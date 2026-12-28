@@ -68,6 +68,7 @@ subnets that have no route to the internet.
 | Queue | `sqs.tf` | `usage` + `usage-dlq` queues | SSE-SQS, redrive after 5 receives, 4-day retention |
 | Registry | `ecr.tf` | ECR repository + lifecycle policy | Scan on push, keep last 10 images, AES256, `force_delete` for easy cleanup |
 | IAM | `iam.tf` | ECS execution role (+ managed policy + secrets inline), ECS task role (+ SQS inline) | Execution role reads exactly 3 secrets; task role can only `sqs:SendMessage` |
+| CI/CD access | `cicd.tf` | GitHub OIDC provider, IAM role `ai-chatbot-<env>-github-deploy` + inline policy | Phase 11; toggled by `enable_github_oidc`, trust pinned to `repo:<repo>:ref:refs/heads/main` |
 | Storage | `storage.tf` | Frontend S3 bucket (private, versioned, SSE-S3, OAC policy) + ALB log bucket (90-day expiry) | Public access blocked everywhere, ACLs disabled |
 | CDN | `cloudfront.tf` | OAC, SPA rewrite function, CloudFront distribution, optional Route 53 A records | Two origins / two behaviors (S3 default, ALB for `/api/*`) |
 | Load balancer | `alb.tf` | ALB, target group, HTTP/HTTPS listeners, listener rule | Default action fixed 403; only `X-Origin-Verify` header requests are forwarded |
@@ -75,7 +76,7 @@ subnets that have no route to the internet.
 | Schema bootstrap | `db_init.tf` | One-off ECS task definition (`mysql:8.4` image) | Applies `backend/src/main/resources/db/schema.sql` to RDS |
 | Observability | `monitoring.tf` | 2 CloudWatch log groups, SNS topic + email subscription, 5 alarms | ALB 5xx (ELB + target), unhealthy hosts, RDS CPU, RDS free storage |
 | Cost control | `budget.tf` | `aws_budgets_budget` | Monthly USD budget, alerts at 50/80/100% actual + 100% forecasted |
-| Outputs | `outputs.tf` | URLs, bucket/distribution/repo/cluster names, `db_bootstrap_command`, ... | Used by the runbook and Phase 11 CI/CD |
+| Outputs | `outputs.tf` | URLs, bucket/distribution/repo/cluster names, `db_bootstrap_command`, `github_actions_role_arn`, ... | Used by the runbook and Phase 11 CI/CD |
 
 ## 3. Network design
 
@@ -309,6 +310,7 @@ the task role). Failures to consume by a future worker go to `usage-dlq` after
 |------|----------------|
 | ECS execution role | `AmazonECSTaskExecutionRolePolicy` (ECR pull, CloudWatch Logs) + inline `secretsmanager:GetSecretValue` on exactly the OpenAI secret, JWT secret and RDS-managed secret |
 | ECS task role | Only `sqs:SendMessage` on the usage queue; the running app has no DB or secret permissions |
+| GitHub Actions deploy | `cicd.tf` (Phase 11): OIDC federation only (no static keys), trust pinned to `repo:<repo>:ref:refs/heads/main`; ECR push on the backend repo, `ecs:UpdateService` on the backend service ARN, S3 object RW/delete on the frontend bucket, CloudFront invalidation on this distribution |
 | OpenAI key | Secrets Manager secret, injected by the ECS agent; placeholder `REPLACE_ME` until the operator puts the real key; `ignore_changes` stops Terraform from overwriting it |
 | JWT secret | Generated 64-char random secret stored in Secrets Manager (not in image or task env) |
 | DB password | RDS-managed secret, never handled by Terraform code |
@@ -444,8 +446,10 @@ aws ecs wait services-stable --cluster ai-chatbot-dev-cluster --services ai-chat
 ```
 
 For an immutable release, build with a SHA tag and apply with
-`terraform apply -var-file=terraform.tfvars -var="backend_image_tag=<sha>"`
-(Phase 11 CI does this automatically).
+`terraform apply -var-file=terraform.tfvars -var="backend_image_tag=<sha>"`.
+The Phase 11 CD workflow pushes each image with both `:<sha>` and `:latest` tags
+and keeps the task definition on `:latest`, so this Terraform flag remains the
+optional immutable-release path.
 
 ### 10.5 Build, upload the frontend and invalidate CloudFront
 
@@ -607,6 +611,8 @@ zone outside Terraform), delete it by hand.
   `terraform plan`/`apply` against AWS, live CloudFront/ALB/RDS behaviour,
   Route 53/ACM certificate issuance, AWS Budgets email delivery, and real
   OpenAI calls from Fargate. Run the section 10 runbook in a sandbox account
-  and destroy with section 11 afterwards. Phase 11 (GitHub Actions CI/CD) will
-  build the ECR image, upload to S3 and deploy ECS using OIDC (no static AWS
-  keys).
+  and destroy with section 11 afterwards. Phase 11 adds the GitHub Actions
+  pipelines (`.github/workflows/ci.yml`, `deploy.yml`) and `cicd.tf` (GitHub
+  OIDC provider + least-privilege deploy role) that automate steps 10.4-10.5
+  with OIDC instead of static AWS keys - see
+  [`docs/cicd/README.md`](../cicd/README.md).

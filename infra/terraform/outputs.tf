@@ -81,3 +81,8 @@ output "db_bootstrap_command" {
   description = "Complete aws ecs run-task command that applies backend/src/main/resources/db/schema.sql to RDS."
   value       = "aws ecs run-task --region ${var.aws_region} --cluster ${aws_ecs_cluster.this.name} --launch-type FARGATE --task-definition ${aws_ecs_task_definition.db_init.arn} --network-configuration \"awsvpcConfiguration={subnets=[${join(",", local.private_app_subnet_ids)}],securityGroups=[${aws_security_group.db_init.id}],assignPublicIp=DISABLED}\""
 }
+
+output "github_actions_role_arn" {
+  description = "IAM role ARN the CD workflow assumes via OIDC (store as the AWS_ROLE_ARN GitHub secret). Empty when enable_github_oidc = false."
+  value       = var.enable_github_oidc ? aws_iam_role.github_actions_deploy[0].arn : ""
+}

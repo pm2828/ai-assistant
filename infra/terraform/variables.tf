@@ -237,3 +237,29 @@ variable "force_destroy_buckets" {
   type        = bool
   default     = true
 }
+
+# ---- CI/CD: GitHub Actions OIDC (Phase 11) ----
+
+variable "enable_github_oidc" {
+  description = "Create the GitHub Actions OIDC provider + least-privilege deploy role (no static AWS keys). If the account already has GitHub's OIDC provider, import it or set this to false."
+  type        = bool
+  default     = true
+}
+
+variable "github_repository" {
+  description = "GitHub repository allowed to assume the deploy role, in owner/name form."
+  type        = string
+  default     = "pm2828/ai-assistant"
+}
+
+variable "github_branch" {
+  description = "Branch whose workflows may assume the deploy role (only the CD workflow on main should deploy)."
+  type        = string
+  default     = "main"
+}
+
+variable "github_oidc_thumbprints" {
+  description = "TLS thumbprints for token.actions.githubusercontent.com. AWS trusts GitHub's OIDC issuer and does not validate these for GitHub; override only if AWS changes the requirement."
+  type        = list(string)
+  default     = ["6938fd4d98bab03faadb97b34396831e3780aea1", "1c58a3a8518e8759bf075b76b750d4f2df264fcd"]
+}

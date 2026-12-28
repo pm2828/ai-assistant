@@ -1,0 +1,160 @@
+name: CD
+
+# Continuous delivery: runs after the CI workflow succeeds on main (or manually
+# from main). Uses GitHub OIDC to assume an AWS role - there are no long-lived
+# AWS access keys in GitHub secrets.
+#
+# Required repository secret : AWS_ROLE_ARN (terraform output -raw github_actions_role_arn)
+# Required repository variables: ECR_REPOSITORY_URL, ECS_CLUSTER_NAME,
+#   ECS_SERVICE_NAME, FRONTEND_BUCKET_NAME, CLOUDFRONT_DISTRIBUTION_ID
+# Optional variables: AWS_REGION (default us-east-1), APP_URL (smoke test)
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write # request the OIDC token that AWS exchanges for temporary credentials
+
+concurrency:
+  group: cd-main
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+
+jobs:
+  deploy:
+    name: Deploy backend + frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # Only successful CI runs on main from this repository, or a manual run on main.
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       github.event.workflow_run.head_branch == 'main')
+    env:
+      DEPLOY_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-session-name: github-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Resolve ECR registry and repository from ECR_REPOSITORY_URL
+        id: ecr
+        env:
+          ECR_REPOSITORY_URL: ${{ vars.ECR_REPOSITORY_URL }}
+        run: |
+          set -euo pipefail
+          registry="${ECR_REPOSITORY_URL%%/*}"
+          repository="${ECR_REPOSITORY_URL#*/}"
+          if [ -z "$registry" ] || [ "$registry" = "$ECR_REPOSITORY_URL" ]; then
+            echo "::error::ECR_REPOSITORY_URL is missing or not in <account>.dkr.ecr.<region>.amazonaws.com/<repo> form"
+            exit 1
+          fi
+          echo "registry=$registry" >> "$GITHUB_OUTPUT"
+          echo "repository=$repository" >> "$GITHUB_OUTPUT"
+
+      - name: Login to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+        with:
+          registry: ${{ steps.ecr.outputs.registry }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: backend
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ steps.ecr.outputs.registry }}/${{ steps.ecr.outputs.repository }}:${{ env.DEPLOY_SHA }}
+            ${{ steps.ecr.outputs.registry }}/${{ steps.ecr.outputs.repository }}:latest
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+
+      - name: Force new ECS deployment and wait for steady state
+        env:
+          ECS_CLUSTER: ${{ vars.ECS_CLUSTER_NAME }}
+          ECS_SERVICE: ${{ vars.ECS_SERVICE_NAME }}
+        run: |
+          set -euo pipefail
+          : "${ECS_CLUSTER:?ECS_CLUSTER_NAME repository variable is not set}"
+          : "${ECS_SERVICE:?ECS_SERVICE_NAME repository variable is not set}"
+          aws ecs update-service \
+            --cluster "$ECS_CLUSTER" \
+            --service "$ECS_SERVICE" \
+            --force-new-deployment \
+            --region "$AWS_REGION" \
+            --query 'service.serviceName' --output text
+          aws ecs wait services-stable \
+            --cluster "$ECS_CLUSTER" \
+            --services "$ECS_SERVICE" \
+            --region "$AWS_REGION"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend
+        working-directory: frontend
+        env:
+          VITE_API_BASE_URL: /
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - name: Sync frontend to S3
+        env:
+          BUCKET: ${{ vars.FRONTEND_BUCKET_NAME }}
+        run: |
+          set -euo pipefail
+          : "${BUCKET:?FRONTEND_BUCKET_NAME repository variable is not set}"
+          # Content-hashed assets can be cached forever; HTML must revalidate.
+          aws s3 sync frontend/dist/assets "s3://${BUCKET}/assets" \
+            --delete --cache-control "public,max-age=31536000,immutable" --region "$AWS_REGION"
+          aws s3 sync frontend/dist "s3://${BUCKET}" \
+            --delete --exclude "assets/*" --cache-control "no-cache" --region "$AWS_REGION"
+
+      - name: Invalidate CloudFront cache
+        env:
+          DISTRIBUTION_ID: ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}
+        run: |
+          set -euo pipefail
+          : "${DISTRIBUTION_ID:?CLOUDFRONT_DISTRIBUTION_ID repository variable is not set}"
+          aws cloudfront create-invalidation \
+            --distribution-id "$DISTRIBUTION_ID" \
+            --paths "/" "/index.html" \
+            --query 'Invalidation.Id' --output text
+
+      - name: Smoke test the deployed stack
+        if: ${{ vars.APP_URL != '' }}
+        env:
+          APP_URL: ${{ vars.APP_URL }}
+        run: |
+          set -euo pipefail
+          body="$(curl --fail --silent --show-error --retry 5 --retry-delay 10 --retry-all-errors "${APP_URL}/api/health")"
+          echo "GET /api/health -> ${body}"
+          status="$(curl --silent --output /dev/null --write-out '%{http_code}' --retry 5 --retry-delay 10 --retry-all-errors "${APP_URL}/login")"
+          test "$status" = "200"
+          echo "GET /login -> ${status}"

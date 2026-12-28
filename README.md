@@ -27,7 +27,9 @@ flowchart LR
 
 All of this is defined as Terraform in [`infra/terraform/`](infra/terraform/README.md) and
 documented with the deploy runbook, cost estimate and cleanup in
-[`docs/aws/README.md`](docs/aws/README.md) (Section 14).
+[`docs/aws/README.md`](docs/aws/README.md) (Section 14). After the first apply, releases are
+automated by two GitHub Actions workflows (`ci.yml` + `deploy.yml`) using GitHub OIDC -
+no static AWS credentials (Phase 11, Section 15; [`docs/cicd/README.md`](docs/cicd/README.md)).
 
 Local development - the Docker Compose stack (from Phase 9; MySQL from Phase 1, Redis from Phase 6) and the hot-reload dev loop:
 
@@ -51,8 +53,8 @@ flowchart LR
 | Frontend | React 19, JavaScript (JSX), Vite 7, React Router 7, Axios |
 | Reliability | Resilience4j (retry with backoff, circuit breaker, rate limiter, bulkhead), timeouts, idempotency keys, async usage analytics (SQS + DLQ) |
 | Testing | JUnit 5, Mockito, MockMvc, AssertJ, Testcontainers (MySQL 8.4 + Redis 7), Postman |
-| DevOps | Git, GitHub Actions, Docker, Docker Compose, nginx, SonarQube, Terraform 1.9+ (AWS provider ~> 6.0) |
-| AWS | VPC (public/private-app/private-db subnets, IGW, NAT), S3 + OAC, CloudFront, ACM, Route 53 (optional), ECR, ECS Fargate, ALB, Application Auto Scaling, RDS MySQL, ElastiCache Redis (optional), Secrets Manager, CloudWatch, SNS, SQS, IAM, AWS Budgets |
+| DevOps | Git, GitHub Actions (CI + CD via OIDC), Docker, Docker Compose, nginx, SonarQube, Terraform 1.9+ (AWS provider ~> 6.0) |
+| AWS | VPC (public/private-app/private-db subnets, IGW, NAT), S3 + OAC, CloudFront, ACM, Route 53 (optional), ECR, ECS Fargate, ALB, Application Auto Scaling, RDS MySQL, ElastiCache Redis (optional), Secrets Manager, CloudWatch, SNS, SQS, IAM roles + GitHub OIDC, AWS Budgets |
 | Optional | Kubernetes / EKS |
 
 ## 3. Repository structure
@@ -61,15 +63,18 @@ flowchart LR
 ai-assitant/
 ├── .env.example                # template for local secrets/env vars (copy to .env)
 ├── .gitignore
+├── .github/
+│   └── workflows/              # CI (ci.yml) + CD (deploy.yml, GitHub OIDC) - Phase 11
 ├── docker-compose.yml          # local stack: mysql, redis, backend, frontend (nginx) with health checks
 ├── README.md
 ├── PROGRESS.md                 # phase-by-phase checklist
 ├── docs/
 │   ├── aws/                    # AWS architecture, deploy runbook, cost & cleanup (Phase 10)
+│   ├── cicd/                   # CI/CD setup, OIDC and pipeline troubleshooting (Phase 11)
 │   ├── interview-notes/        # per-phase interview study notes
 │   └── postman/                # Postman collection (one request per endpoint)
 ├── infra/
-│   └── terraform/              # AWS infrastructure as code (Phase 10): VPC, RDS, ECS, ALB, S3/CloudFront, ...
+│   └── terraform/              # AWS infrastructure as code (Phase 10) + GitHub OIDC deploy role (Phase 11)
 ├── backend/                    # Spring Boot application
 │   ├── Dockerfile              # multi-stage Maven -> JRE 17 alpine, non-root (Phase 9)
 │   ├── .dockerignore
@@ -906,7 +911,7 @@ All services use `restart: unless-stopped` and reach each other over the default
 
 ### 13.5 Configuration in Compose
 
-- `docker-compose.yml` passes every backend setting from the root `.env` with a default (`${OPENAI_MODEL:-gpt-4o-mini}`, ...), mirroring Section 15. `DB_URL` and `REDIS_HOST` are **fixed in the compose file** to `mysql` and `redis`: inside a container `localhost` is the container itself, not the host.
+- `docker-compose.yml` passes every backend setting from the root `.env` with a default (`${OPENAI_MODEL:-gpt-4o-mini}`, ...), mirroring Section 16. `DB_URL` and `REDIS_HOST` are **fixed in the compose file** to `mysql` and `redis`: inside a container `localhost` is the container itself, not the host.
 - `.env` is read by Compose for interpolation only; it is never copied into an image.
 - Frontend build arg `FRONTEND_API_BASE_URL` (default `/`) controls the API base URL inlined into the bundle. `/` means same-origin; set it to e.g. `http://localhost:8080` only if the browser should call the backend directly (then add `http://localhost:3000` to `CORS_ALLOWED_ORIGINS`).
 - Extra host ports: `BACKEND_PORT` and `FRONTEND_PORT` in `.env` (defaults `8080` and `3000`).
@@ -940,7 +945,8 @@ The production target from Section 1 is defined as code in [`infra/terraform/`](
 | `secrets.tf`, `sqs.tf`, `iam.tf` | OpenAI key + generated JWT secret + ALB origin-verify header secret, usage queue + DLQ, ECS execution role vs task role |
 | `ecr.tf`, `ecs.tf`, `alb.tf` | Backend repository, ECS cluster/task/service + Auto Scaling, ALB + target group + listeners + header rule |
 | `storage.tf`, `cloudfront.tf` | Private frontend bucket + OAC policy, ALB log bucket, CloudFront distribution + SPA rewrite function, optional ACM aliases + Route 53 records |
-| `monitoring.tf`, `budget.tf`, `outputs.tf` | Log groups, SNS + 5 alarms, monthly AWS Budget with email alerts, outputs incl. `db_bootstrap_command` |
+| `cicd.tf` | GitHub OIDC provider, trust policy and least-privilege deploy role for the CD workflow (Phase 11) |
+| `monitoring.tf`, `budget.tf`, `outputs.tf` | Log groups, SNS + 5 alarms, monthly AWS Budget with email alerts, outputs incl. `db_bootstrap_command`, `github_actions_role_arn` |
 | `validate.sh`, `.terraform.lock.hcl`, `terraform.tfvars.example`, `backend.tf.example` | Static check, provider checksums (aws 6.75.0 / random 3.9.1), sample variables, optional S3 remote state |
 
 ### 14.2 Network and security groups
@@ -1003,7 +1009,7 @@ flowchart TB
 - **Deployments:** rolling 100-200% with deregistration delay 30 s and `stopTimeout = 30`; deployment circuit breaker with rollback; `wait_for_steady_state = false` so the first apply works before the image/schema exist.
 - **Auto Scaling:** Application Auto Scaling target tracking on service CPU 60% and memory 75%, min 1 / max 4 tasks; `desired_count` is ignored after creation because Auto Scaling owns it.
 - **Frontend delivery:** `npm run build` with `VITE_API_BASE_URL=/`, hashed `dist/assets/*` uploaded `immutable`, `index.html` `no-cache`, CloudFront invalidation. Default `*.cloudfront.net` certificate; setting `app_domain`/`api_domain` + `acm_certificate_arn` (+ optional `route53_zone_id`) switches CloudFront to ACM with TLS 1.2+ and CloudFront -> ALB to HTTPS on `api_domain`.
-- **IAM:** execution role = ECR pull + logs + `secretsmanager:GetSecretValue` on exactly 3 secrets; task role = only `sqs:SendMessage`. No static AWS credentials anywhere.
+- **IAM:** execution role = ECR pull + logs + `secretsmanager:GetSecretValue` on exactly 3 secrets; task role = only `sqs:SendMessage`. No static AWS credentials anywhere. The GitHub Actions deploy role (`cicd.tf`) follows the same principle: OIDC federation instead of keys (Section 15).
 
 ### 14.6 Observability, cost and cleanup
 
@@ -1023,6 +1029,8 @@ Deploy steps (PowerShell, from the repo root) - full detail in [`docs/aws/README
 4. `docker build --platform linux/amd64 -t <ecr-url>:latest backend`, push, `aws ecs update-service --force-new-deployment`, `aws ecs wait services-stable`.
 5. Build the frontend with `VITE_API_BASE_URL=/`, `aws s3 sync` assets + rest with the right `Cache-Control`, `aws cloudfront create-invalidation`.
 
+Steps 4-5 are automated by the GitHub Actions CD workflow once the OIDC role is applied and the GitHub secret/variables are configured (Section 15).
+
 | Check (no AWS account needed) | Result |
 |------|--------|
 | `infra/terraform/validate.sh` in the `hashicorp/terraform:1.9.8` image | `fmt -check` clean; `init -backend=false` installed aws **6.75.0** + random **3.9.1** from the lock file; `validate` -> `Success! The configuration is valid.` |
@@ -1033,7 +1041,85 @@ Deploy steps (PowerShell, from the repo root) - full detail in [`docs/aws/README
 
 **Interview notes:** [`docs/interview-notes/phase-10-aws-architecture.md`](docs/interview-notes/phase-10-aws-architecture.md) (network design, OAC vs public buckets, SPA fallback, CORS/Host, ALB lockdown, RDS-managed password, db-init, ECS roles/scaling, cost, Q&A).
 
-## 15. Environment variables reference
+## 15. CI/CD (Phase 11)
+
+Two GitHub Actions workflows in [`.github/workflows/`](.github/workflows/) build, test, scan and release the monorepo. Setup steps, the secret/variables tables, the OIDC trust policy and the pipeline troubleshooting guide live in [`docs/cicd/README.md`](docs/cicd/README.md). **CI never touches AWS; only CD assumes a short-lived IAM role through GitHub OIDC - no AWS access keys are stored in GitHub.**
+
+> **Status:** workflows validated statically with `actionlint` (exit 0) and `terraform validate` (incl. `cicd.tf`); **not executed on live GitHub/AWS** in this phase. `docs/cicd/README.md` section 2 is the one-time setup.
+
+```mermaid
+flowchart LR
+    GH[push / pull_request] --> CI
+    subgraph CI["ci.yml - permissions: contents: read"]
+        B["backend<br/>mvn -B -ntp verify<br/>104 tests incl. Testcontainers"]
+        F["frontend<br/>npm ci + npm run build"]
+        D["docker<br/>build images, push: false"]
+        S["sonarqube<br/>opt-in via vars.SONAR_ENABLED"]
+        B --> D
+        F --> D
+    end
+    CI -->|"workflow_run: success on main"| CD
+    subgraph CD["deploy.yml - permissions: id-token: write"]
+        O["OIDC -> IAM role"] --> ECR["ECR :sha + :latest"] --> ECS["ECS force-new-deployment<br/>wait services-stable"] --> WEB["npm run build<br/>S3 sync + CloudFront invalidation"] --> SMK["smoke test<br/>/api/health + /login"]
+    end
+```
+
+### 15.1 Workflows
+
+| Workflow | Trigger | Jobs / steps |
+|----------|---------|--------------|
+| [`ci.yml`](.github/workflows/ci.yml) (`name: CI`) | `push` / `pull_request` to `main`, `workflow_dispatch`; `concurrency: ci-<ref>` cancels superseded runs | `backend` - JDK 17 Temurin + Maven cache, `mvn -B -ntp verify` (all 104 tests + jar packaging), surefire reports uploaded on failure; `frontend` - Node 22 + npm cache, `npm ci --no-audit --no-fund`, `npm run build` with `VITE_API_BASE_URL=/`, `dist/` artifact; `docker` - `build-push-action@v6` for both images with `push: false` and `type=gha` cache; `sonarqube` - only when `vars.SONAR_ENABLED == 'true'`, compiles tests and runs `sonarqube-scan-action@v5` with `sonar.qualitygate.wait=true` |
+| [`deploy.yml`](.github/workflows/deploy.yml) (`name: CD`) | `workflow_run` of `CI` (`completed`, `main`) + `workflow_dispatch` on `main`; `concurrency: cd-main` queues, never cancels | checkout of `workflow_run.head_sha` -> `configure-aws-credentials@v4` (`secrets.AWS_ROLE_ARN`) -> resolve ECR registry/repo from `vars.ECR_REPOSITORY_URL` -> `amazon-ecr-login@v2` -> build `linux/amd64` backend image, push `:<git-sha>` and `:latest` -> `aws ecs update-service --force-new-deployment` + `aws ecs wait services-stable` -> frontend build (`VITE_API_BASE_URL=/`) -> `aws s3 sync` (hashed `assets/*` `immutable` with `--delete`, rest `no-cache` excluding `assets/*`) -> `aws cloudfront create-invalidation --paths "/" "/index.html"` -> optional smoke test when `vars.APP_URL` is set |
+
+Why split CI and CD:
+
+- **No cloud credentials on pull requests.** CI runs untrusted PR code with `permissions: contents: read` only; `id-token: write` exists solely in `deploy.yml`.
+- **"CI failed -> nothing deploys".** CD listens for a successful `CI` run on `main` and checks out the exact verified commit (`workflow_run.head_sha`).
+- **Fork protection.** `workflow_run` runs in the base-repo context with secrets available, so the deploy job also requires `head_repository.full_name == github.repository` and `head_branch == 'main'`.
+- **ECR push lives in CD** because it needs AWS credentials; CI proves both Dockerfiles build and shares the `type=gha` cache with CD.
+
+### 15.2 GitHub OIDC instead of static AWS keys
+
+`infra/terraform/cicd.tf` (toggled by `enable_github_oidc`, default `true`) creates GitHub's OIDC provider (`https://token.actions.githubusercontent.com`, audience `sts.amazonaws.com`), the role `ai-chatbot-<env>-github-deploy` (1-hour max session) and its inline policy. The trust policy allows `sts:AssumeRoleWithWebIdentity` only when `aud` is `sts.amazonaws.com` and `sub` matches `repo:<github_repository>:ref:refs/heads/<github_branch>` - defaults `pm2828/ai-assistant` @ `main`.
+
+| Policy statement | Grants |
+|------------------|--------|
+| `EcrLogin` | `ecr:GetAuthorizationToken` on `*` (the one action that cannot be resource-scoped) |
+| `EcrPushBackendImage` | push/pull layer + manifest actions on the backend repository ARN only |
+| `EcsReadForDeploy` | `ecs:Describe*` / `ListTasks` read-only |
+| `EcsUpdateBackendService` | `ecs:UpdateService` on the computed backend service ARN only |
+| `FrontendBucketList` / `FrontendBucketObjects` | list, get, put, delete in the frontend bucket only |
+| `CloudFrontInvalidation` | `CreateInvalidation` + `GetInvalidation` on this distribution only |
+
+The role cannot read Secrets Manager, touch RDS/IAM, register task definitions or change infrastructure - it can only push the image, redeploy the existing service and publish the frontend. Output `github_actions_role_arn` is the only AWS identity stored in GitHub (as the `AWS_ROLE_ARN` secret). If the account already has GitHub's OIDC provider, `terraform import` it or set `enable_github_oidc = false`.
+
+### 15.3 One-time setup
+
+1. `terraform -chdir=infra/terraform apply -var-file=terraform.tfvars` -> `terraform -chdir=infra/terraform output -raw github_actions_role_arn`.
+2. GitHub **Settings -> Secrets and variables -> Actions**: secret `AWS_ROLE_ARN` (+ optional `SONAR_TOKEN`); variables `ECR_REPOSITORY_URL`, `ECS_CLUSTER_NAME`, `ECS_SERVICE_NAME`, `FRONTEND_BUCKET_NAME`, `CLOUDFRONT_DISTRIBUTION_ID` (+ optional `AWS_REGION`, `APP_URL`, `SONAR_ENABLED`, `SONAR_HOST_URL`, `SONAR_PROJECT_KEY`).
+3. Branch protection on `main` requiring the CI checks (`Backend - compile + tests`, `Frontend - build`, `Docker - build images`, optional `SonarQube - static analysis`).
+4. AWS prerequisites from Section 14.7 steps 2-3 (OpenAI key stored in Secrets Manager, `db-init` task run) before the first CD rollout needs healthy tasks.
+
+### 15.4 Deployment, rollback and troubleshooting
+
+- **Rolling ECS deploy:** `aws ecs update-service --force-new-deployment` makes ECS pull the fresh `:latest`; `aws ecs wait services-stable` blocks until the new task passes `/actuator/health` and the old task is drained. The Phase 10 deployment circuit breaker rolls back a task that never becomes healthy.
+- **Immutable alternative:** every image is also tagged `:<git-sha>`; `terraform apply -var-file=terraform.tfvars -var="backend_image_tag=<sha>"` pins that SHA in a new task definition revision for strictly immutable, auditable releases.
+- **Frontend cache strategy:** hashed `assets/*` are immutable for a year and old hashes are pruned; `index.html` is `no-cache` and invalidated at CloudFront so a deploy is visible immediately. Trade-off: deleting old hashed files immediately leaves a small window where a cached old `index.html` could request a removed chunk - acceptable because `index.html` is `no-cache` + invalidated.
+- **Smoke test:** when `APP_URL` is set, CD retries `GET /api/health` and requires `GET /login` to return `200` with `curl --retry 5 --retry-delay 10 --retry-all-errors`.
+- **Failed pipeline troubleshooting:** [`docs/cicd/README.md` section 4](docs/cicd/README.md) maps every common symptom (Testcontainers/Docker on the runner, schema/entity drift, `@WebMvcTest` mocks, lockfile drift, OIDC `AssumeRoleWithWebIdentity` denials, existing OIDC provider, ECR/S3/CloudFront AccessDenied, `ecs wait` timeouts, stale site after invalidation, smoke-test failures) to cause and fix, plus how to read failures (failing step + annotation, `backend-surefire-reports` artifact, ECS service events, CloudWatch `/aws/ecs/<prefix>/backend`, ALB target health).
+
+### 15.5 Verification
+
+| Check (no GitHub / AWS account needed) | Result |
+|------|--------|
+| `rhysd/actionlint` (Docker) on `.github/workflows/` | exit 0 - YAML, expressions, contexts and embedded shell scripts are valid |
+| `infra/terraform/validate.sh` (incl. `cicd.tf`, variables, output) | `fmt -check` clean; init installed aws 6.75.0 + random 3.9.1 from the lock file; `validate` -> `Success! The configuration is valid.` |
+| Static review | no AWS access keys anywhere; `id-token: write` only in `deploy.yml`; trust `sub`/`aud` pinned; role policy scoped to one repo/service/bucket/distribution |
+| Not verified | a live Actions run, OIDC token exchange with AWS STS, ECR push, ECS rollout/rollback, S3 sync, CloudFront invalidation, SonarQube scan against a real server, the public smoke test |
+
+**Interview notes:** [`docs/interview-notes/phase-11-cicd.md`](docs/interview-notes/phase-11-cicd.md) (CI/CD split, OIDC deep dive, deployment strategies, rollback, security hardening, pitfalls, Q&A).
+
+## 16. Environment variables reference
 
 | Variable | Default | Used from |
 |----------|---------|-----------|
@@ -1069,9 +1155,9 @@ Deploy steps (PowerShell, from the repo root) - full detail in [`docs/aws/README
 | `BACKEND_PORT` / `FRONTEND_PORT` | `8080` / `3000` | Phase 9 (host ports of the Compose app containers) |
 | `FRONTEND_API_BASE_URL` | `/` | Phase 9 (build arg for `frontend/Dockerfile`; `/` = same-origin through nginx) |
 
-**Secret rules:** never commit `.env`, never put `OPENAI_API_KEY` in React code, Docker images, `application.yml` or GitHub logs. On AWS the values come from Terraform variables (non-secret settings), AWS Secrets Manager (OpenAI key, JWT secret, RDS-managed DB password) and the ECS task definition; the real OpenAI key is set with the AWS CLI after apply and never stored in Terraform state. To generate `JWT_SECRET` locally: `[Convert]::ToBase64String((1..48 | ForEach-Object { Get-Random -Max 256 }))`.
+**Secret rules:** never commit `.env`, never put `OPENAI_API_KEY` in React code, Docker images, `application.yml` or GitHub logs. On AWS the values come from Terraform variables (non-secret settings), AWS Secrets Manager (OpenAI key, JWT secret, RDS-managed DB password) and the ECS task definition; the real OpenAI key is set with the AWS CLI after apply and never stored in Terraform state. GitHub Actions holds no AWS credentials - only the role ARN (`AWS_ROLE_ARN`, a secret by hygiene) and non-secret repository variables; the CD job obtains temporary credentials with OIDC. To generate `JWT_SECRET` locally: `[Convert]::ToBase64String((1..48 | ForEach-Object { Get-Random -Max 256 }))`.
 
-## 16. Phase plan
+## 17. Phase plan
 
 See [PROGRESS.md](PROGRESS.md) for the checklist. Phases:
 
