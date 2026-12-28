@@ -71,6 +71,7 @@ ai-assitant/
 ├── docs/
 │   ├── aws/                    # AWS architecture, deploy runbook, cost & cleanup (Phase 10)
 │   ├── cicd/                   # CI/CD setup, OIDC and pipeline troubleshooting (Phase 11)
+│   ├── design/                 # system design: HLD (scaling, capacity) + LLD (classes, sequences, patterns) - Phase 12
 │   ├── interview-notes/        # per-phase interview study notes
 │   └── postman/                # Postman collection (one request per endpoint)
 ├── infra/
@@ -604,7 +605,7 @@ After a successful exchange `MessageService` builds a `UsageEvent` (`eventId` UU
 | `false` (default, local) | `LogUsageEventPublisher` | JSON line in the application log (`usage event {...}` on an `analytics-N` thread) - a log shipper / CloudWatch Logs metric filter can aggregate it |
 | `true` (AWS) | `SqsUsageEventPublisher` | JSON message to `USAGE_ANALYTICS_QUEUE_URL` via AWS SDK v2; credentials come from the default provider chain (env, profile, task IAM role) |
 
-Events carry identifiers and token counters only - never message content - so they can feed billing or dashboards without exposing conversations. Delivery is best effort: publish failures are logged and swallowed. The SQS queue is expected to have a redrive policy (`maxReceiveCount` -> DLQ) so a message that keeps failing does not block the queue, and an at-least-once consumer deduplicates on `eventId`. A transactional outbox would be the next step if events must never be lost (Phase 12 system design).
+Events carry identifiers and token counters only - never message content - so they can feed billing or dashboards without exposing conversations. Delivery is best effort: publish failures are logged and swallowed. The SQS queue is expected to have a redrive policy (`maxReceiveCount` -> DLQ) so a message that keeps failing does not block the queue, and an at-least-once consumer deduplicates on `eventId`. A transactional outbox would be the next step if events must never be lost (Phase 12 design, Section 16).
 
 ### 10.6 Graceful degradation
 
@@ -911,7 +912,7 @@ All services use `restart: unless-stopped` and reach each other over the default
 
 ### 13.5 Configuration in Compose
 
-- `docker-compose.yml` passes every backend setting from the root `.env` with a default (`${OPENAI_MODEL:-gpt-4o-mini}`, ...), mirroring Section 16. `DB_URL` and `REDIS_HOST` are **fixed in the compose file** to `mysql` and `redis`: inside a container `localhost` is the container itself, not the host.
+- `docker-compose.yml` passes every backend setting from the root `.env` with a default (`${OPENAI_MODEL:-gpt-4o-mini}`, ...), mirroring Section 17. `DB_URL` and `REDIS_HOST` are **fixed in the compose file** to `mysql` and `redis`: inside a container `localhost` is the container itself, not the host.
 - `.env` is read by Compose for interpolation only; it is never copied into an image.
 - Frontend build arg `FRONTEND_API_BASE_URL` (default `/`) controls the API base URL inlined into the bundle. `/` means same-origin; set it to e.g. `http://localhost:8080` only if the browser should call the backend directly (then add `http://localhost:3000` to `CORS_ALLOWED_ORIGINS`).
 - Extra host ports: `BACKEND_PORT` and `FRONTEND_PORT` in `.env` (defaults `8080` and `3000`).
@@ -1119,7 +1120,92 @@ The role cannot read Secrets Manager, touch RDS/IAM, register task definitions o
 
 **Interview notes:** [`docs/interview-notes/phase-11-cicd.md`](docs/interview-notes/phase-11-cicd.md) (CI/CD split, OIDC deep dive, deployment strategies, rollback, security hardening, pitfalls, Q&A).
 
-## 16. Environment variables reference
+## 16. System design: HLD & LLD (Phase 12)
+
+Phase 12 is a design phase - no runtime code changed. It documents the system **as built in Phases 1-11** and how it scales from **1k to 10k to 100k monthly active users**, grounded in the actual classes, schema, config and Terraform.
+
+| Document | What it covers |
+|----------|----------------|
+| [`docs/design/HLD.md`](docs/design/HLD.md) | System context, logical + AWS topology, data architecture (MySQL / Redis / SQS / S3), capacity model with assumptions, bottlenecks B1-B14, tier plans (1k / 10k / 100k incl. async pipeline + outbox), reliability/DR, security, SLOs, cost drivers, as-built vs roadmap |
+| [`docs/design/LLD.md`](docs/design/LLD.md) | Package map, ER diagram, class diagrams, sequence diagrams (register/login, send message, list chats), resilience chain detail, error contract, API summary, concurrency invariants, patterns catalogue (Strategy, Decorator, Adapter, Repository, Mapper, Chain of Responsibility, Cache-Aside, ...), frontend design, configuration surface, known gaps |
+| [`docs/interview-notes/phase-12-system-design.md`](docs/interview-notes/phase-12-system-design.md) | Scaling playbook, bottleneck deep dives, deploy without downtime, 18 Q&As, pitfalls checklist, verification map |
+
+> **Status:** analytical design - capacity numbers are estimates from stated assumptions and Little's law (DAU/MAU 20%, 10 messages per active user per day, 10x peak factor, 3 s average AI latency), **not** load-test results. Roadmap items (async send pipeline, transactional outbox, RDS Proxy, read replicas, partitions, `server.shutdown=graceful`, WAF) are explicitly marked as not built.
+
+```mermaid
+flowchart LR
+    subgraph T1["1k MAU - as built"]
+        A1["1 task 0.5 vCPU"] --> D1[(RDS db.t4g.micro<br/>single-AZ)]
+        A1 --> R1[(Redis optional)]
+        A1 --> O1[OpenAI Responses API]
+        A1 --> Q1[[SQS usage + DLQ]]
+    end
+    subgraph T2["10k MAU - sizing only"]
+        A2["2-4 tasks"] --> D2[(t4g.small/medium<br/>Multi-AZ)]
+        A2 --> R2[(Redis + replica)]
+        A2 --> O2["OpenAI - higher TPM tier"]
+    end
+    subgraph T3["100k MAU - target architecture"]
+        API["Send API 202"] --> OB[(outbox + RDS r6g.large<br/>Multi-AZ + Proxy)]
+        OB --> Q3[[SQS send jobs]]
+        Q3 --> W["worker pool<br/>scale on queue depth"]
+        W --> O3["OpenAI + quota strategy"]
+    end
+    T1 --> T2 --> T3
+```
+
+### 16.1 Capacity model
+
+| Metric | 1k MAU | 10k MAU | 100k MAU |
+|--------|--------|---------|----------|
+| DAU (20%) | 200 | 2,000 | 20,000 |
+| Messages / day | 2,000 | 20,000 | 200,000 |
+| Avg -> peak msg/s (10x) | 0.023 -> 0.23 | 0.23 -> 2.31 | 2.31 -> **23.1** |
+| Concurrent AI calls (3 s, Little's law) | 0.7 | 7 | **69** |
+| ECS tasks at bulkhead 5 | 1 | 2 | **14 min, 18-20 for headroom** |
+| Worst-case DB connections (10/task) | 10 | 20 | **140 > ~85 on db.t4g.micro** |
+| Message rows / month (~1 KB each) | 120k | 1.2M | **12M (~12 GB/month)** |
+| Peak prompt tokens / min (1k-3k per turn) | 14k-41k | 139k-416k | **1.4M-4.2M** |
+| OpenAI cost / month (list-price estimate) | ~$20-40 | ~$200-400 | **~$2k-3.8k** |
+
+### 16.2 Bottlenecks and scaling levers
+
+| Bottleneck | Bites at | Lever |
+|------------|----------|-------|
+| OpenAI tokens-per-minute quota | 10k-100k (1.4M-4.2M prompt TPM peak) | Higher TPM tier, multiple keys/projects, history summarization, cheaper model, prompt caching |
+| Resilience4j state per JVM | 10k+ | Size per task (limits multiply by task count); shared Redis token bucket for a strict global cap |
+| Servlet thread held for the whole AI call | 100k | Async send: 202 + outbox -> SQS jobs -> workers -> polling/SSE (or streaming) |
+| DB connections vs RDS `max_connections` | 100k | RDS Proxy, larger class, small pool (TXs are short), read replicas |
+| Table growth + cleanup on every replica | 100k | Partitions/archiving, batched purge, ShedLock or ECS scheduled task |
+| Full history loaded then trimmed in Java | long chats | SQL `LIMIT` query, cursor pagination on chat detail, rolling summary |
+| Retry envelope vs 60 s edge timeouts | slow provider | Total deadline across attempts, stream/async |
+
+### 16.3 LLD highlights (as built)
+
+- **Send path:** TX1 (ownership, idempotency replay, history snapshot) -> Redis per-user rate limit -> `Retry(CircuitBreaker(RateLimiter(Bulkhead(OpenAIClient))))` -> TX2 atomic persist (user + assistant message, `chat.touch()`, idempotency row) -> cache evict -> async usage event.
+- **Two transactions around the provider call** keep Hikari connections held for milliseconds; provider failure persists nothing.
+- **Idempotency race:** unique `(user_id, idempotency_key)` is the arbiter; concurrent loser rolls back and replays the winner's stored response; request hash mismatch -> 409.
+- **Fail-open Redis:** `chat:list:{userId}` TTL 60 s and `ratelimit:send:{userId}:{epochMinute}` (Lua INCR+EXPIRE, 70 s) degrade to MySQL / unlimited with a warning.
+- **Patterns:** Strategy (`AiClient`, `UsageEventPublisher`), Decorator (`ResilientAiClient`), Adapter (`OpenAIClient`), Repository (ownership-scoped derived queries), Mapper, Chain of Responsibility (security filter chain), Cache-Aside, Idempotency Key, fail-open degradation.
+- **Frontend:** optimistic pending bubble, `crypto.randomUUID()` `Idempotency-Key` reused on retry, failed bubble Retry/Dismiss, 401 -> logout via `UNAUTHORIZED_EVENT`.
+
+### 16.4 Deploy without downtime
+
+As built: rolling ECS deployment (100-200%), ALB health checks `/actuator/health` with 60 s grace period, 30 s deregistration delay, `stopTimeout` 30 s, deployment circuit breaker rollback, immutable hashed assets with no-cache `index.html` + CloudFront invalidation, and safe client retries via `Idempotency-Key`.
+
+**Gap:** `application.yml` does not set `server.shutdown=graceful` (default `immediate`), so in-flight requests can be cut on SIGTERM. Fix (roadmap): `server.shutdown=graceful`, `spring.lifecycle.timeout-per-shutdown-phase=25s`, ALB deregistration delay 40-60 s, plus Flyway expand-contract migrations for schema changes.
+
+### 16.5 Verification
+
+| Check | Result |
+|-------|--------|
+| Source grounding | HLD/LLD facts verified against `MessageService`, `ChatService`, `ChatListCache`, `SendRateLimiter`, `ResilientAiClient`, `OpenAIClient`, `ResilienceConfig`, `JwtAuthenticationFilter`, `SecurityConfig`, `GlobalExceptionHandler`, `IdempotencyCleanupJob`, `SqsUsageEventPublisher`, `AsyncConfig`, entities, `schema.sql`, `application.yml`, `infra/terraform/` |
+| Links and anchors | Checked relative links and section cross-references in the three new docs and README |
+| Not verified | Load tests, Redis/MySQL benchmarks, provider token quota measurements, live AWS behaviour at 10k/100k (numbers are analytical estimates with assumptions stated) |
+
+**Interview notes:** [`docs/interview-notes/phase-12-system-design.md`](docs/interview-notes/phase-12-system-design.md) (capacity math, bottlenecks, scaling playbook, deploy without downtime, Q&A).
+
+## 17. Environment variables reference
 
 | Variable | Default | Used from |
 |----------|---------|-----------|
@@ -1157,7 +1243,7 @@ The role cannot read Secrets Manager, touch RDS/IAM, register task definitions o
 
 **Secret rules:** never commit `.env`, never put `OPENAI_API_KEY` in React code, Docker images, `application.yml` or GitHub logs. On AWS the values come from Terraform variables (non-secret settings), AWS Secrets Manager (OpenAI key, JWT secret, RDS-managed DB password) and the ECS task definition; the real OpenAI key is set with the AWS CLI after apply and never stored in Terraform state. GitHub Actions holds no AWS credentials - only the role ARN (`AWS_ROLE_ARN`, a secret by hygiene) and non-secret repository variables; the CD job obtains temporary credentials with OIDC. To generate `JWT_SECRET` locally: `[Convert]::ToBase64String((1..48 | ForEach-Object { Get-Random -Max 256 }))`.
 
-## 17. Phase plan
+## 18. Phase plan
 
 See [PROGRESS.md](PROGRESS.md) for the checklist. Phases:
 
