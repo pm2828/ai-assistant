@@ -41,7 +41,7 @@ flowchart LR
 | Backend | Java 17, Spring Boot 3.5.x, Spring Web, Spring Data JPA, Hibernate, Spring Security, Bean Validation, Actuator, Maven |
 | Database | MySQL 8.4 (Docker locally, RDS on AWS), Redis 7 (chat-list cache + per-user rate limit, Docker locally / ElastiCache on AWS) |
 | AI | OpenAI Responses API, configurable model via `OPENAI_MODEL`, token usage tracking |
-| Frontend | React.js, JavaScript, Vite, Axios / Fetch |
+| Frontend | React 19, JavaScript (JSX), Vite 7, React Router 7, Axios |
 | Reliability | Resilience4j (retry with backoff, circuit breaker, rate limiter, bulkhead), timeouts, idempotency keys, async usage analytics (SQS + DLQ) |
 | Testing | JUnit 5, Mockito, MockMvc, AssertJ, Testcontainers (MySQL 8.4 + Redis 7), Postman |
 | DevOps | Git, GitHub Actions, Docker, Docker Compose, SonarQube |
@@ -87,7 +87,21 @@ ai-assitant/
 │           ├── repository/         # RepositoryTest (@DataJpaTest + Testcontainers MySQL)
 │           ├── integration/        # ChatFlowIntegrationTest (@SpringBootTest + MySQL + Redis + AI stub)
 │           └── support/            # TestInfrastructure (singleton MySQL 8.4 + Redis 7 containers)
-└── frontend/                   # React + Vite app (scaffolded in Phase 8)
+└── frontend/                   # React 19 + Vite 7 SPA (Phase 8)
+    ├── .env.example            # VITE_API_BASE_URL=http://localhost:8080
+    ├── index.html
+    ├── package.json
+    ├── vite.config.js          # dev server :5173 (strictPort), preview :4173
+    ├── public/favicon.svg
+    └── src/
+        ├── main.jsx            # StrictMode > BrowserRouter > AuthProvider > App
+        ├── App.jsx             # routes: /login, /register, / and /chats/:chatId (protected)
+        ├── api/                # client.js (Axios + JWT interceptor), auth.js, chats.js
+        ├── auth/               # AuthContext.jsx (session state machine), storage.js
+        ├── components/         # AuthLayout, ChatSidebar, MessageList, MessageInput, ProtectedRoute, ConnectionScreen, LoadingScreen, Icons
+        ├── pages/              # LoginPage, RegisterPage, ChatPage
+        ├── styles/             # global.css (tokens/primitives), auth.css, chat.css
+        └── utils/              # errors.js (toApiError), format.js (dates, tokens)
 ```
 
 ### Why the layered architecture?
@@ -111,7 +125,7 @@ Request flow: `Controller -> Service -> Repository -> Entity/DB`, with `Client` 
 |------|---------|---------|
 | JDK | 17 (Temurin recommended) | Compile/run backend |
 | Maven | 3.9+ | Build backend (or use Maven Wrapper) |
-| Node.js | 20 LTS or 22 LTS | React frontend (needed from Phase 8) |
+| Node.js | 20.19+ or 22.12+ (Vite 7 requirement; Node 24 also works) | React frontend (Phase 8) |
 | Docker Desktop | latest | Local MySQL + Redis, later backend/frontend containers |
 | Git | latest | Version control |
 | IDE | IntelliJ IDEA / VS Code | Development |
@@ -122,7 +136,7 @@ Verify after installation (PowerShell):
 ```powershell
 java -version      # expect: openjdk version "17.x"
 mvn -v             # expect: Apache Maven 3.9.x, Java version: 17.x
-node -v            # expect: v20.x or v22.x
+node -v            # expect: v20.19+, v22.12+ or v24.x
 npm -v
 docker version     # client + server must both respond
 git --version
@@ -664,7 +678,130 @@ mvn clean package                          # tests + executable jar
 - **Postman:** [`docs/postman/ai-chatbot.postman_collection.json`](docs/postman/ai-chatbot.postman_collection.json) covers every endpoint manually (auth, chats, messages with `Idempotency-Key`, health).
 - **Interview notes:** [`docs/interview-notes/phase-7-testing.md`](docs/interview-notes/phase-7-testing.md) (test pyramid, unit vs integration trade-offs, Testcontainers, MockMvc slices, Mockito pitfalls, Q&A).
 
-## 12. Environment variables reference
+## 12. React frontend (Phase 8)
+
+Single-page app in `frontend/` built with **React 19, Vite 7, React Router 7 and Axios** (no CSS framework, no icon library). It talks only to the REST API from Sections 7-8 - the OpenAI key never reaches the browser.
+
+### 12.1 Run it locally
+
+Requires Node.js **20.19+ or 22.12+** (Vite 7), a running backend on `:8080` and MySQL/Redis (`docker compose up -d mysql redis`).
+
+```powershell
+cd frontend
+Copy-Item .env.example .env      # optional - the default VITE_API_BASE_URL is http://localhost:8080
+npm install
+npm run dev                      # http://localhost:5173
+```
+
+Other scripts:
+
+```powershell
+npm run build                    # production bundle in frontend/dist/ (used by Phase 9 Dockerfile / S3)
+npm run preview                  # serve the built bundle on http://localhost:4173
+```
+
+> `VITE_API_BASE_URL` is **inlined into the bundle at build time** and `VITE_*` variables are public by definition - never put secrets in `frontend/.env`.
+
+### 12.2 Routes
+
+| Route | Access | Description |
+|-------|--------|-------------|
+| `/login` | public (redirects to `/` when already signed in) | `usernameOrEmail` + password; shows the "session expired" notice after a `401`; returns to the page the user originally requested |
+| `/register` | public | Same rules as `RegisterRequest` (username 3-50 `[a-zA-Z0-9_]`, valid email, password 8-72, confirm match); server `fieldErrors` and `409` duplicates are mapped back onto the fields; signs in automatically after success |
+| `/` | protected | Welcome panel ("Start a new chat") + sidebar |
+| `/chats/:chatId` | protected | Conversation view with messages, composer and loading/error states; a non-numeric id redirects to `/` |
+
+### 12.3 Architecture
+
+```
+Browser
+  └── main.jsx  StrictMode > BrowserRouter > AuthProvider > App
+        ├── AuthContext   session state: checking | authenticated | anonymous | unreachable
+        ├── api/client.js Axios instance: VITE_API_BASE_URL, Bearer interceptor, global 401 handling
+        ├── pages/        LoginPage, RegisterPage, ChatPage (owns chats, active chat, pending send, draft)
+        ├── components/   ChatSidebar, MessageList, MessageInput, ProtectedRoute, ConnectionScreen, LoadingScreen, Icons
+        └── utils/        toApiError (ErrorResponse -> UI error), date/token formatters
+```
+
+| Concern | Files | Notes |
+|---------|-------|-------|
+| Session state | `auth/AuthContext.jsx`, `auth/storage.js` | Token + user in `localStorage` (`ai-chatbot.token`, `ai-chatbot.user`) with an in-memory fallback if storage is blocked |
+| HTTP layer | `api/client.js`, `api/auth.js`, `api/chats.js` | Axios instance, 60s timeout, request interceptor adds `Authorization: Bearer <token>`; `sendMessage` passes the `Idempotency-Key` header |
+| Error normalisation | `utils/errors.js` | `toApiError(error)` -> `{ status, message, fieldErrors, retryAfter }` from the backend `ErrorResponse` (also handles timeout and "cannot reach server") |
+| Chat workspace | `pages/ChatPage.jsx` | Single state owner for the sidebar list (page size 20, "Load older chats"), active chat, optimistic exchange, draft, create/delete errors; request-id guards drop stale responses |
+| Sidebar | `components/ChatSidebar.jsx` | Dark sidebar; off-canvas drawer below 820px (hamburger, backdrop, Escape); skeleton, empty and error states; inline delete confirmation; user chip + sign out |
+| Conversation | `components/MessageList.jsx`, `components/MessageInput.jsx` | Bubbles with token usage tooltip, typing dots, failed-exchange card, auto-scroll; auto-grow textarea, Enter to send, Shift+Enter newline, 4000-char counter |
+| Styling | `styles/global.css`, `styles/auth.css`, `styles/chat.css` | CSS variables + shared primitives; `global.css` is imported first in `main.jsx` so page stylesheets can override shared classes |
+
+### 12.4 Session handling
+
+`AuthProvider` exposes a small state machine:
+
+| `status` | Meaning | What the user sees |
+|----------|---------|--------------------|
+| `checking` | A stored token is being verified with `GET /api/auth/me` | Full-screen spinner "Checking your session..." |
+| `authenticated` | `/me` returned `200` | Routes render |
+| `anonymous` | No token, after logout, or after a real `401` | `/login` (with a "Your session has expired..." notice when it was a `401`) |
+| `unreachable` | Token exists but the backend answered `503` or could not be reached | "Can't reach the server" card with **Try again** - the stored token is kept |
+
+- Only a real `401` clears the session. A `503` or network failure during bootstrap does **not** log the user out (Section 10.6 error contract).
+- The Axios response interceptor clears storage and broadcasts an `unauthorized` event on `401` - **except** for `/api/auth/login` and `/api/auth/register`, so a wrong password shows a form error instead of a "session expired" notice.
+- `ProtectedRoute` sends unauthenticated users to `/login` with `state.from`; after a successful login `LoginPage` navigates back to that internal path (never to an external URL).
+- Any component can call `logout(message)` via `useAuth()`; the sidebar sign-out button calls it and navigates to `/login`.
+
+### 12.5 Sending a message: optimistic UI + idempotent retry
+
+1. **Send** - the composer clears and a local "pending" exchange renders immediately: the user bubble ("Sending...") plus an animated typing indicator. A UUID is generated per user action (`crypto.randomUUID()` with a fallback) as the `Idempotency-Key`.
+2. **Request** - `POST /api/chats/{chatId}/messages` with `{ content }` and the `Idempotency-Key` header.
+3. **Success (`201`)** - the pending bubbles are replaced by the persisted `userMessage` / `assistantMessage` (deduplicated by id), the chat jumps to the top of the sidebar with the new `updatedAt`, and the header message count updates.
+4. **Failure (`502` / `503` / `504` / `429` / network)** - the bubble is kept and marked "Not sent", and an alert card shows the server's message (plus a `Retry-After` hint for `429`) with **Retry** and **Dismiss**.
+   - **Retry** re-sends the same content with the **same `Idempotency-Key`**. Provider failures persist nothing (Section 9), so the server simply tries again; if the first attempt actually committed and only the response was lost, the backend replays the stored `201` instead of creating duplicate messages (Section 10.3).
+   - **Dismiss** discards the failed exchange and restores the text into the composer (when the composer is empty).
+
+### 12.6 Loading and error states
+
+| Situation | UI |
+|-----------|----|
+| Initial chat list | Sidebar skeleton rows |
+| Chat list request fails | Sidebar inline error + **Try again** |
+| Opening a chat | "Loading chat..." spinner in the main panel |
+| Chat load fails (`404`, `503`, network) | "Couldn't open this chat" panel with **Try again** and **Back to start** |
+| Create chat fails | Error banner (in the sidebar or welcome panel, wherever the action was triggered) |
+| Delete fails | Sidebar alert with dismiss; a `404` removes the row locally (already gone server-side) |
+| Send fails | Failed bubble + alert card with Retry / Dismiss (Section 12.5) |
+| Invalid form input | Inline field errors; server `fieldErrors` merged into fields |
+| Wrong credentials | Red banner with the backend message (`Invalid username/email or password`) |
+| `401` on any authenticated request | Session cleared, redirected to `/login` with notice |
+| Backend unreachable at startup | "Can't reach the server" + Try again; token kept |
+
+### 12.7 Key files
+
+| File | Purpose |
+|------|---------|
+| `frontend/package.json`, `vite.config.js`, `index.html` | Vite 7 + React 19 setup; dev server `:5173` (`strictPort`), preview `:4173` |
+| `frontend/.env.example` | `VITE_API_BASE_URL=http://localhost:8080` |
+| `frontend/src/main.jsx`, `App.jsx` | Providers + routes (`/login`, `/register`, `/`, `/chats/:chatId`, `*` -> `/`) |
+| `frontend/src/api/client.js`, `auth.js`, `chats.js` | Axios instance with JWT interceptor; one function per backend endpoint |
+| `frontend/src/auth/AuthContext.jsx`, `storage.js` | Session state machine, localStorage persistence, unauthorized event |
+| `frontend/src/pages/LoginPage.jsx`, `RegisterPage.jsx`, `ChatPage.jsx` | Screens + chat workspace |
+| `frontend/src/components/*` | AuthLayout, ChatSidebar, MessageList, MessageInput, ProtectedRoute, ConnectionScreen, LoadingScreen, Icons |
+| `frontend/src/utils/errors.js`, `format.js` | `toApiError`, time/date/token formatting |
+| `frontend/src/styles/*` | Design tokens, auth layout, chat layout (responsive at 820px) |
+
+### 12.8 Security notes
+
+- The JWT is kept in `localStorage` for simplicity. That is readable by JavaScript, so a successful XSS could steal it; mitigations here are React's default output escaping (message text is rendered as text, never `dangerouslySetInnerHTML`), a short 15-minute token lifetime and the global `401` handler. A production hardening step is an HttpOnly `SameSite` cookie (or access token in memory + refresh cookie) - a common interview follow-up.
+- No secret is shipped to the browser: `OPENAI_API_KEY` and `JWT_SECRET` live only on the backend; `VITE_*` variables end up in the bundle and are treated as public.
+- CORS on the backend allows only `http://localhost:5173` and exposes `Retry-After` (Section 7).
+
+### 12.9 Verification
+
+- `npm run build` succeeds: Vite 7.3.8, 120 modules, JS 361 kB (117 kB gzip), CSS 21 kB (4.9 kB gzip).
+- Browser end-to-end run against the real backend + a local Responses API stub (no real OpenAI key): logged-out redirect, register with validation errors, auto-login, new chat, send + reply with token count, simulated provider `500` -> failed bubble + error card -> **Retry** succeeds without duplicating the message, reload keeps the session and messages, second chat + sidebar switching, inline-confirm delete, mobile 390x844 off-canvas sidebar, logout, wrong-password banner, re-login with chats restored.
+- The browser run caught one real bug: `global.css` was bundled **after** `chat.css`, so `.icon-button { display: inline-flex }` overrode `.menu-button` / `.sidebar-close { display: none }` and showed the hamburger and close buttons on desktop. Fixed by importing `global.css` first in `main.jsx`; computed styles were re-verified (`none` at 1280px, visible at 390px).
+- **Interview notes:** [`docs/interview-notes/phase-8-react-frontend.md`](docs/interview-notes/phase-8-react-frontend.md) (SPA architecture, auth state machine, optimistic updates + idempotency, error handling, CSS pitfalls, Q&A).
+
+## 13. Environment variables reference
 
 | Variable | Default | Used from |
 |----------|---------|-----------|
@@ -683,6 +820,7 @@ mvn clean package                          # tests + executable jar
 | `JWT_SECRET` | *(empty -> ephemeral dev key)* | Phase 3 |
 | `JWT_EXPIRATION` | `15m` | Phase 3 |
 | `CORS_ALLOWED_ORIGINS` | `http://localhost:5173` | Phase 3 |
+| `VITE_API_BASE_URL` | `http://localhost:8080` | Phase 8 (frontend `frontend/.env`; inlined into the bundle at build time) |
 | `REDIS_HOST` / `REDIS_PORT` | `localhost` / `6379` | Phase 6 |
 | `REDIS_TIMEOUT` / `REDIS_CONNECT_TIMEOUT` | `2s` / `2s` | Phase 6 |
 | `CHAT_LIST_CACHE_TTL` | `60s` | Phase 6 |
@@ -699,7 +837,7 @@ mvn clean package                          # tests + executable jar
 
 **Secret rules:** never commit `.env`, never put `OPENAI_API_KEY` in React code, Docker images, `application.yml` or GitHub logs. On AWS the values come from Secrets Manager.
 
-## 13. Phase plan
+## 14. Phase plan
 
 See [PROGRESS.md](PROGRESS.md) for the checklist. Phases:
 
